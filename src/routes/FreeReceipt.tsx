@@ -11,7 +11,12 @@ import {
   resolvePayment,
   type FreePayKind,
 } from '@/lib/free-receipt'
-import { syncFromServer } from '@/lib/inventory'
+import {
+  ensureFreshForMatching,
+  isInventoryCacheFresh,
+  markInventoryCacheSuspect,
+  syncFromServer,
+} from '@/lib/inventory'
 import {
   fiscalize,
   CardNotConnectedError,
@@ -120,14 +125,19 @@ export default function FreeReceipt() {
   const targetTiyin = Math.round((Number.parseFloat(sumInput.replace(',', '.')) || 0) * 100)
   const sumValid = targetTiyin > 0
 
-  /** Свежий пул: локальный кэш мог разойтись с сервером. */
+  /**
+   * Пул для подбора. Кэш остатков свежий, пока на связи живые обновления с
+   * сервера и полная синхронизация была недавно (фоном — раз в 5 минут):
+   * тогда подбираем сразу, без похода на сервер. Иначе — синхронизация, но
+   * ждём её не дольше 8 секунд, а при плохой сети 2 минуты не ждём совсем
+   * (см. ensureFreshForMatching). Перед пробитием касса всё равно сверит
+   * остатки с сервером, а «товара уже нет» вернёт к свежему подбору.
+   */
   async function freshPool() {
-    try {
-      await syncFromServer({ forceFull: true })
-    } catch {
-      // Синк не удался — работаем с тем, что есть. Показать кассиру
-      // устаревшие остатки лучше, чем не показать ничего.
-    }
+    await ensureFreshForMatching({
+      isFresh: isInventoryCacheFresh,
+      sync: () => syncFromServer({ forceFull: true }),
+    })
     return loadMatcherPool(opts)
   }
 
@@ -226,7 +236,11 @@ export default function FreeReceipt() {
       }
       if (e instanceof InventoryConflictError) {
         // Остатки разошлись, пока кассир собирал чек. План устарел —
-        // пересобираем, иначе повтор упрётся в ту же нехватку.
+        // пересобираем, иначе повтор упрётся в ту же нехватку. Кэшу больше
+        // не верим: следующий подбор возьмёт остатки с сервера (синхронизацию
+        // запускаем сразу, чтобы она успела, пока кассир читает сообщение).
+        markInventoryCacheSuspect()
+        void syncFromServer({ forceFull: true }).catch(() => {})
         setPlan(null)
         setReceiptUid(unresolvedUid.current)
         setError('Остатки изменились — товар разобрали. Подберите заново.')

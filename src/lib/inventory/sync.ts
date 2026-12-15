@@ -35,6 +35,104 @@ import { InventoryServerClient } from './server-client'
 import type { RemoteInvItem } from './types'
 import { DEMAND_SYNC_KEY } from '@/lib/moysklad/poller'
 
+// ── Свежесть кэша для подбора ──────────────────────────────────────────────
+
+/** Когда последний раз прошла полная синхронизация (epoch ms; 0 — не было). */
+let lastFullSyncAt = 0
+/**
+ * Кэш под подозрением: касса упёрлась в «товара уже нет» — сервер знает
+ * остатки лучше. Следующий подбор обязан взять свежие с сервера. Снимается
+ * полной синхронизацией.
+ */
+let cacheSuspect = false
+
+export function getLastFullSyncAt(): number {
+  return lastFullSyncAt
+}
+
+export function markInventoryCacheSuspect(): void {
+  cacheSuspect = true
+}
+
+/**
+ * Можно ли подбирать по локальному кэшу, не ходя на сервер: живые
+ * обновления остатков (SSE) на связи, полная синхронизация была недавно
+ * (фоном она идёт раз в 5 минут) и кэш не под подозрением. Иначе подбор
+ * сначала синхронизируется.
+ */
+export function isCacheFresh(opts: { sseConnected: boolean; now?: number; maxAgeMs?: number }): boolean {
+  const now = opts.now ?? Date.now()
+  const maxAge = opts.maxAgeMs ?? 6 * 60 * 1000
+  return opts.sseConnected && !cacheSuspect && lastFullSyncAt > 0 && now - lastFullSyncAt < maxAge
+}
+
+/** Для тестов. */
+export function _resetSyncFreshnessForTests(): void {
+  lastFullSyncAt = 0
+  cacheSuspect = false
+}
+
+/** Локальная строка-зеркало серверного прихода — только то, что пишет синхронизация. */
+interface MirrorRow {
+  server_item_id: number
+  name: string
+  class_code: string
+  package_code: string | null
+  vat_percent: number
+  unit_price_tiyin: number
+  qty_received: number
+  qty_consumed: number
+  received_at: number
+}
+
+/** server_item_id → строка; 'dup' — строк с этим id несколько (такие всегда переписываем). */
+type Mirror = Map<number, MirrorRow | 'dup'>
+
+async function loadLocalMirror(): Promise<Mirror> {
+  const db = await getDb()
+  const rows = await db.select<MirrorRow[]>(
+    `SELECT server_item_id, name, class_code, package_code, vat_percent,
+            unit_price_tiyin, qty_received, qty_consumed, received_at
+       FROM esf_items
+      WHERE server_item_id IS NOT NULL`,
+  )
+  const map: Mirror = new Map()
+  for (const r of rows) map.set(r.server_item_id, map.has(r.server_item_id) ? 'dup' : r)
+  return map
+}
+
+function remoteReceivedAtSec(remote: RemoteInvItem): number {
+  return Math.floor(new Date(remote.received_at).getTime() / 1000)
+}
+
+/** Что записала бы синхронизация — то же, что уже лежит локально? */
+export function sameAsRemote(local: MirrorRow, remote: RemoteInvItem): boolean {
+  return (
+    local.name === remote.name &&
+    local.class_code === remote.class_code &&
+    (local.package_code ?? '') === (remote.package_code ?? '') &&
+    Number(local.vat_percent) === Number(remote.vat_percent) &&
+    Number(local.unit_price_tiyin) === Number(remote.unit_price_tiyin) &&
+    Number(local.qty_received) === Number(remote.available) &&
+    Number(local.qty_consumed) === 0 &&
+    Number(local.received_at) === remoteReceivedAtSec(remote)
+  )
+}
+
+function mirrorFromRemote(remote: RemoteInvItem): MirrorRow {
+  return {
+    server_item_id: remote.id,
+    name: remote.name,
+    class_code: remote.class_code,
+    package_code: remote.package_code ?? '',
+    vat_percent: remote.vat_percent,
+    unit_price_tiyin: remote.unit_price_tiyin,
+    qty_received: remote.available,
+    qty_consumed: 0,
+    received_at: remoteReceivedAtSec(remote),
+  }
+}
+
 /**
  * Прочитать конфиг из настроек. Если нет url/api_key — возвращает null
  * (это значит магазин не залогинен или сессия пуста — AppGate должен
@@ -96,6 +194,12 @@ export async function syncFromServer(opts: {
   // изменения произошедшие во время самого sync.
   let firstServerTime: string | null = null
 
+  // Локальное зеркало одним запросом: строку, которая не изменилась, не
+  // переписываем. Раньше каждая из ~1,5 тыс. строк шла своими SELECT и
+  // UPDATE (каждый UPDATE — отдельная транзакция с записью на диск), и
+  // «Подобрать» в «Чеке по сумме» ждал этого на каждом нажатии.
+  const mirror = await loadLocalMirror()
+
   // eslint-disable-next-line no-constant-condition
   while (true) {
     let resp
@@ -116,7 +220,14 @@ export async function syncFromServer(opts: {
 
     for (const remote of resp.items) {
       try {
-        await upsertRemoteItem(remote)
+        const local = mirror.get(remote.id)
+        if (local === undefined) {
+          await upsertRemoteItem(remote, 'insert')
+          mirror.set(remote.id, mirrorFromRemote(remote))
+        } else if (local === 'dup' || !sameAsRemote(local, remote)) {
+          await upsertRemoteItem(remote, 'update')
+          if (local !== 'dup') mirror.set(remote.id, mirrorFromRemote(remote))
+        }
         seenServerIds.add(remote.id)
         synced++
       } catch (e) {
@@ -145,6 +256,9 @@ export async function syncFromServer(opts: {
       const msg = e instanceof Error ? e.message : String(e)
       await log.warn('inventory.sync', `reconcile failed: ${msg}`)
     }
+    // Остатки всех приходов только что взяты с сервера целиком.
+    lastFullSyncAt = Date.now()
+    cacheSuspect = false
   }
 
   if (firstServerTime) {
@@ -245,18 +359,26 @@ async function reconcileDeletedItems(
  *   - server.id → local.server_item_id (NEW колонка из миграции 003)
  *   - source = 'remote' (новый источник)
  */
-export async function upsertRemoteItem(remote: RemoteInvItem): Promise<void> {
+export async function upsertRemoteItem(
+  remote: RemoteInvItem,
+  /** Уже известно по зеркалу, есть ли строка, — не спрашиваем базу ещё раз. */
+  known?: 'insert' | 'update',
+): Promise<void> {
   const db = await getDb()
   const ts = now()
-  const receivedAtSec = Math.floor(new Date(remote.received_at).getTime() / 1000)
+  const receivedAtSec = remoteReceivedAtSec(remote)
 
-  // Проверим — есть ли локальная строка по server_item_id?
-  const existing = await db.select<Array<{ id: number }>>(
-    `SELECT id FROM esf_items WHERE server_item_id = $1 LIMIT 1`,
-    [remote.id],
-  )
+  // Есть ли локальная строка по server_item_id?
+  const exists =
+    known != null
+      ? known === 'update'
+      : (
+          await db.select<Array<{ id: number }>>(`SELECT id FROM esf_items WHERE server_item_id = $1 LIMIT 1`, [
+            remote.id,
+          ])
+        ).length > 0
 
-  if (existing.length > 0) {
+  if (exists) {
     await db.execute(
       `UPDATE esf_items
          SET name = $1,

@@ -23,6 +23,7 @@ import {
 } from './index'
 import { emitItemsUpdated } from './event-bus'
 import type { SseEvent } from './sse'
+import { isCacheFresh } from './sync'
 
 // ── Singleton state ─────────────────────────────────────────────────
 
@@ -148,6 +149,14 @@ export function stopInventoryRuntime(): void {
 /** Текущий статус SSE-подписки. Используется в UI-индикаторах. */
 export function getInventorySseStatus(): typeof sseStatus {
   return sseStatus
+}
+
+/**
+ * Можно ли подбирать по локальному кэшу без похода на сервер: SSE на связи,
+ * полная синхронизация была меньше 6 минут назад, кэш не под подозрением.
+ */
+export function isInventoryCacheFresh(): boolean {
+  return isCacheFresh({ sseConnected: sseStatus === 'connected' })
 }
 
 // ── SSE event handler ───────────────────────────────────────────────

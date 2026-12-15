@@ -21,6 +21,8 @@ export {
   syncShopConfig,
   upsertRemoteItem,
   applyItemsUpdate,
+  markInventoryCacheSuspect,
+  getLastFullSyncAt,
 } from './sync'
 export {
   recordReserved,
@@ -43,11 +45,13 @@ export {
   ensureInventoryRuntime,
   stopInventoryRuntime,
   getInventorySseStatus,
+  isInventoryCacheFresh,
 } from './runtime'
 export { signInWithCode, applyServerMoysklad, signOut, hasActiveSession } from './login'
 export type { LoginErrorCode, LoginSuccess, LoginFailure } from './login'
 export { onItemsUpdated, emitItemsUpdated } from './event-bus'
 export type { ItemsUpdatedPayload } from './event-bus'
+export { ensureFreshForMatching, type FreshOutcome } from './fresh-for-matching'
 export {
   migrateLocalToServer,
   getMigrationStats,
