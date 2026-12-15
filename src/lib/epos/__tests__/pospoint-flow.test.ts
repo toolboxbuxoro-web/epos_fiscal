@@ -11,6 +11,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { SettingKey } from '@/lib/db/types'
 
 const H = vi.hoisted(() => ({
+  /** Команды Rust (Tauri invoke): снимок системы и UI Automation. null — «не Windows». */
+  invoke: null as null | ((cmd: string, args?: any) => Promise<any>),
   settings: new Map<string, string>(),
   logs: [] as Array<{ level: string; source: string; message: string; details?: any }>,
   fr: [] as any[],
@@ -35,6 +37,9 @@ const H = vi.hoisted(() => ({
 }))
 
 vi.mock('@tauri-apps/plugin-http', () => ({ fetch: (u: string, i?: any) => H.fetch!(u, i) }))
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (cmd: string, args?: any) => (H.invoke ? H.invoke(cmd, args) : Promise.reject(new Error('no tauri'))),
+}))
 vi.mock('@/lib/log', () => {
   const mk = (level: string) => async (source: string, message: string, details?: unknown) => {
     H.logs.push({ level, source, message, details })
@@ -662,6 +667,7 @@ beforeEach(() => {
   H.failInserts = 0
   fake = new FakePospoint()
   H.fetch = fake.fetch
+  H.invoke = null
   urlSeq++
   const nowSec = Math.floor(Date.now() / 1000)
   const set = (k: string, v: string) => H.settings.set(k, v)
@@ -1326,6 +1332,271 @@ describe('фоновая проверка Pospoint', () => {
 })
 
 // ── Переключение программы фискализации ─────────────────────────────────────
+
+// ── Pospoint не принимает чеки: причина и самопочинка ───────────────────────
+
+/**
+ * Компьютер кассы глазами Rust-команд: netstat (6461 слушается, только пока
+ * Pospoint «поднят» — fake.down = false), tasklist (Pospoint.exe запущен) и
+ * окно Pospoint с переключателем «Режим интеграции».
+ */
+function fakeWindows(
+  opts: { switchOn?: boolean; noSwitch?: boolean; onStartsServer?: boolean; onVanishes?: boolean } = {},
+) {
+  const st = {
+    switchOn: opts.switchOn ?? true,
+    calls: [] as string[],
+    /** Что показывала полоса «касса сама включает…» в момент каждого вызова. */
+    healingSeen: [] as Array<[string, boolean]>,
+    args: [] as any[],
+  }
+  H.invoke = async (cmd: string, args?: any) => {
+    if (cmd === 'pospoint_probe_raw') {
+      const lines = ['  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1052']
+      if (!fake.down) lines.push('  TCP    127.0.0.1:6461         0.0.0.0:0              LISTENING       8812')
+      return {
+        supported: true,
+        netstat: lines.join('\r\n'),
+        tasklist: '"Pospoint.exe","8812","Console","1","245 300 K","Running","DESKTOP\\Kassa","0:01:23","Pospoint"',
+        uptime_sec: 1200,
+        error: null,
+      }
+    }
+    if (cmd === 'pospoint_ui') {
+      st.calls.push(args.mode)
+      st.args.push(args)
+      st.healingSeen.push([args.mode, !!M.sync.getPospointHealth().healing])
+      let action = 'none'
+      if ((args.mode === 'off' || args.mode === 'invoke') && !fake.down) {
+        action = 'port-listening'
+      } else if (args.mode === 'off') {
+        action = st.switchOn ? 'toggled-off' : 'already-off'
+        st.switchOn = false
+        fake.down = true
+      } else if (args.mode === 'on' && !opts.onVanishes) {
+        action = st.switchOn ? 'already-on' : 'toggled-on'
+        if (!st.switchOn && opts.onStartsServer !== false) fake.down = false
+        st.switchOn = true
+      }
+      const el = { name: 'Режим интеграции', type: 'ControlType.CheckBox', pattern: 'toggle', state: st.switchOn ? 'on' : 'off', enabled: true }
+      return JSON.stringify({
+        ok: true,
+        windows: [{ pid: 8812, title: 'Pospoint', process: 'Pospoint' }],
+        candidates: opts.noSwitch ? [] : [el],
+        sample: opts.noSwitch ? [{ name: 'Продажа', type: 'ControlType.Button', pattern: 'invoke' }] : [],
+        action,
+        ...(action !== 'none' && action !== 'port-listening' ? { after: el } : {}),
+      })
+    }
+    throw new Error(`unknown command ${cmd}`)
+  }
+  return st
+}
+
+describe('Pospoint не принимает чеки — причина и самопочинка', () => {
+  afterEach(() => M.sync._resetPospointHealthForTests())
+  const status = () => H.logs.filter((l) => l.source === 'pospoint.status')
+  const down3 = async () => {
+    for (let i = 0; i < 3; i++) await settle(M.sync.runPospointHealthOnce())
+  }
+
+  it('открыт, а приём чеков выключен (Хазрати) — касса сама выключает и включает режим; кассиру ни одной ошибки', async () => {
+    fake.down = true
+    const w = fakeWindows({ switchOn: true })
+    await settle(M.sync.runPospointHealthOnce())
+    await settle(M.sync.runPospointHealthOnce())
+    expect(w.calls).toEqual([]) // до подтверждения сбоя — не трогаем
+    await settle(M.sync.runPospointHealthOnce())
+    expect(w.calls).toEqual(['find', 'off', 'on', 'find'])
+    // Нажимаем — только по найденному переключателю и с портом кассы.
+    expect(w.args[1]).toMatchObject({ mode: 'off', port: 6461, target: { name: 'Режим интеграции', type: 'ControlType.CheckBox' } })
+    // «Касса сама включает…» — не во время поиска, а когда правда нажимаем.
+    expect(w.healingSeen).toEqual([
+      ['find', false],
+      ['off', true],
+      ['on', true],
+      ['find', true],
+    ])
+    expect(M.sync.getPospointHealth()).toMatchObject({ state: 'up', autoHealed: true, downConfirmed: false, healing: false })
+    expect(M.sync.getPospointHealth().recoveredAt).toBeTruthy()
+    expect(errLogs()).toEqual([])
+    expect(status().map((l) => l.details?.event)).toEqual(['healed', 'up'])
+    expect(status()[0]!.details).toMatchObject({ kind: 'not-listening', uptimeMin: 20 })
+    expect(status()[1]!.message).toMatch(/починила касса/)
+  })
+
+  it('после входа по паролю режим выключен — касса просто включает', async () => {
+    fake.down = true
+    const w = fakeWindows({ switchOn: false })
+    await down3()
+    expect(w.calls).toEqual(['find', 'on', 'find'])
+    expect(M.sync.getPospointHealth().state).toBe('up')
+  })
+
+  it('переключатель не найден — error с причиной и образцом окна; кассиру — точное действие', async () => {
+    fake.down = true
+    const w = fakeWindows({ noSwitch: true })
+    await down3()
+    expect(w.calls).toEqual(['find'])
+    expect(w.healingSeen).toEqual([['find', false]])
+    const h = M.sync.getPospointHealth()
+    expect(h).toMatchObject({ state: 'down', downConfirmed: true, healing: false })
+    expect(h.diagnosis?.kind).toBe('not-listening')
+    const e = errLogs().filter((l) => l.source === 'pospoint.status')
+    expect(e).toHaveLength(1)
+    expect(e[0]!.message).toMatch(/приём чеков выключен/)
+    expect(e[0]!.details).toMatchObject({ event: 'down', kind: 'not-listening' })
+    // Образец кнопок окна — без надписей (там бывают товары и имя кассира).
+    expect(e[0]!.details.ui.sample[0]).toMatchObject({ type: 'ControlType.Button', nameLen: 7 })
+    expect(JSON.stringify(e[0]!.details)).not.toMatch(/Продажа/)
+    // Кассир нажал «Фискализировать» — причина и что сделать, а не общий текст.
+    const err = M.pp.toUserError(new M.ppc.PospointUnavailableError('registerSaleFull', 'нет ответа на /health'), 'sale')
+    expect(err.message).toMatch(/приём чеков выключен\. В Pospoint выключите и включите «Режим интеграции»/)
+  })
+
+  it('кассир починил сам — «снова принимает чеки» с простоем, касса себе не приписывает', async () => {
+    fake.down = true
+    fakeWindows({ noSwitch: true })
+    await down3()
+    vi.setSystemTime(Date.now() + 5 * 60_000)
+    fake.down = false
+    await settle(M.sync.runPospointHealthOnce())
+    const up = status().find((l) => l.details?.event === 'up')
+    expect(up?.message).toMatch(/снова принимает чеки \(простой \d+ мин\)/)
+    expect(up?.details).toMatchObject({ autoHealed: false, kind: 'not-listening' })
+    expect(M.sync.getPospointHealth()).toMatchObject({ state: 'up', autoHealed: false, diagnosis: null })
+  })
+
+  it('самопочинка выключена в настройках — только причина, ничего не нажимаем', async () => {
+    H.settings.set(SettingKey.PospointAutoHeal, 'false')
+    fake.down = true
+    const w = fakeWindows()
+    await down3()
+    expect(w.calls).toEqual([])
+    expect(M.sync.getPospointHealth().diagnosis?.kind).toBe('not-listening')
+    expect(errLogs().some((l) => l.source === 'pospoint.status' && /приём чеков выключен/.test(l.message))).toBe(true)
+  })
+
+  it('не помогло — повтор не раньше чем через 3 минуты и не больше трёх раз за сбой; режим остаётся включённым', async () => {
+    fake.down = true
+    const w = fakeWindows({ switchOn: true, onStartsServer: false })
+    await down3()
+    const offs = () => w.calls.filter((m) => m === 'off').length
+    expect(offs()).toBe(1)
+    await settle(M.sync.runPospointHealthOnce()) // через 10 секунд — не повторяем
+    expect(offs()).toBe(1)
+    for (let k = 0; k < 5; k++) {
+      vi.setSystemTime(Date.now() + 3 * 60_000 + 1_000)
+      await settle(M.sync.runPospointHealthOnce())
+    }
+    expect(offs()).toBe(3)
+    expect(w.switchOn).toBe(true)
+    expect(errLogs().filter((l) => l.details?.event === 'heal-failed')).toHaveLength(2)
+    expect(M.sync.getPospointHealth()).toMatchObject({ state: 'down', downConfirmed: true })
+  })
+
+  it('переключатель не найден — окно смотрим не чаще раза в 3 минуты, «Проверить» — сразу', async () => {
+    fake.down = true
+    const w = fakeWindows({ noSwitch: true })
+    await down3()
+    expect(w.calls).toEqual(['find'])
+    for (let i = 0; i < 6; i++) await settle(M.sync.runPospointHealthOnce()) // ещё минута по 10 секунд
+    expect(w.calls).toEqual(['find'])
+    await settle(M.sync.recheckPospointNow()) // кассир нажал «Проверить»
+    expect(w.calls).toEqual(['find', 'find'])
+    vi.setSystemTime(Date.now() + 3 * 60_000 + 1_000)
+    await settle(M.sync.runPospointHealthOnce())
+    expect(w.calls).toEqual(['find', 'find', 'find'])
+    expect(w.healingSeen.every(([, h]) => !h)).toBe(true)
+  })
+
+  it('«вкл» не подтвердилось — кассиру: режим мог остаться выключенным, проверьте значок', async () => {
+    fake.down = true
+    fakeWindows({ switchOn: true, onVanishes: true })
+    await down3()
+    const h = M.sync.getPospointHealth()
+    expect(h.state).toBe('down')
+    expect(h.diagnosis?.title).toMatch(/мог остаться выключенным/)
+    expect(h.diagnosis?.action).toMatch(/включите его/)
+    const e = errLogs().find((l) => l.source === 'pospoint.status')
+    expect(e?.details).toMatchObject({ leftUnsure: true })
+  })
+
+  it('долгий сбой, починить не выходит — не больше 3 нажатий за весь сбой, и через час тоже', async () => {
+    fake.down = true
+    const w = fakeWindows({ switchOn: true, onStartsServer: false })
+    await down3()
+    for (let k = 0; k < 12; k++) {
+      // 12 × 15 минут = 3 часа: часовой лимит обнулится, а лимит на сбой — нет
+      vi.setSystemTime(Date.now() + 15 * 60_000)
+      await settle(M.sync.runPospointHealthOnce())
+    }
+    expect(w.calls.filter((m) => m === 'off')).toHaveLength(3)
+    expect(w.switchOn).toBe(true)
+  })
+
+  it('Pospoint «мигает» — нажимаем не больше 3 раз в час по всем сбоям', async () => {
+    const w = fakeWindows({ switchOn: true })
+    for (let k = 0; k < 5; k++) {
+      fake.down = true
+      w.switchOn = true // режим «включён», а сервер упал
+      await down3()
+      if (fake.down) {
+        // касса не стала чинить (лимит) — кассир поднял сам
+        fake.down = false
+      }
+      await settle(M.sync.runPospointHealthOnce())
+      expect(M.sync.getPospointHealth().state).toBe('up')
+      vi.setSystemTime(Date.now() + 5 * 60_000)
+    }
+    expect(w.calls.filter((m) => m === 'off')).toHaveLength(3)
+  })
+
+  it('сбоев много — подробных записей не больше 6 в час', async () => {
+    H.settings.set(SettingKey.PospointAutoHeal, 'false')
+    fakeWindows()
+    for (let k = 0; k < 9; k++) {
+      fake.down = true
+      await down3()
+      fake.down = false
+      await settle(M.sync.runPospointHealthOnce())
+      vi.setSystemTime(Date.now() + 2 * 60_000)
+    }
+    const ev = (e: string) => status().filter((l) => l.details?.event === e).length
+    expect(ev('down')).toBe(6)
+    expect(ev('up')).toBe(6)
+  })
+
+  it('Pospoint работает — раз в сутки запоминаем программу и видно ли переключатель, ничего не нажимая', async () => {
+    const w = fakeWindows()
+    await settle(M.sync.runPospointHealthOnce())
+    expect(H.settings.get(SettingKey.PospointProcess)).toBe('Pospoint.exe')
+    expect(w.calls).toEqual(['find'])
+    const id = status().find((l) => l.details?.event === 'identity')
+    expect(id?.message).toMatch(/Pospoint\.exe; переключатель «Режим интеграции» виден \(toggle, on\)/)
+    expect(JSON.stringify(id?.details)).not.toMatch(/Kassa/) // пользователя Windows не шлём
+    await settle(M.sync.runPospointHealthOnce())
+    expect(w.calls).toEqual(['find'])
+  })
+
+  it('пока Pospoint лежит, проверяем каждые 10 секунд; ожил — снова раз в минуту', async () => {
+    let n = 0
+    const orig = fake.fetch
+    H.fetch = (u: string, i?: any) => {
+      if (String(u).endsWith('/health')) n++
+      return orig(u, i)
+    }
+    fake.down = true
+    M.sync.ensurePospointSyncStarted()
+    await vi.advanceTimersByTimeAsync(65_000)
+    expect(n).toBeGreaterThanOrEqual(7)
+    fake.down = false
+    await vi.advanceTimersByTimeAsync(15_000)
+    n = 0
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(n).toBeLessThanOrEqual(3)
+  })
+})
 
 describe('переключение кассы на другую программу', () => {
   let R: typeof import('../switch-readiness')

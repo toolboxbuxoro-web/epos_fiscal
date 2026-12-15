@@ -36,6 +36,7 @@ import {
   type PospointZReport,
 } from './pospoint-client'
 import type { FiscalReceiptInfo } from './types'
+import { getLastPospointDiagnosis } from './pospoint-probe'
 
 // ── Ошибки ────────────────────────────────────────────────────────────────
 
@@ -879,6 +880,11 @@ export async function sendWithRecovery(
 export function toUserError(e: unknown, op: Operation): Error {
   if (e instanceof PospointUserError) return e
   if (e instanceof PospointUnavailableError) {
+    // Фоновая проверка уже посмотрела, что на компьютере, — говорим точно.
+    const d = getLastPospointDiagnosis()
+    if (d && d.kind !== 'unknown') {
+      return new PospointUserError(`${d.title}. ${d.action} Чек не пробит — затем нажмите ещё раз.`)
+    }
     return new PospointUserError(
       'Программа Pospoint не отвечает. Откройте Pospoint, войдите и включите «Режим интеграции» (значок вверху экрана) и «Использовать локальный адрес». Если они уже включены — выключите и включите «Режим интеграции» снова. Чек не пробит, затем повторите.',
     )

@@ -1,5 +1,6 @@
 use tauri_plugin_sql::{Migration, MigrationKind};
 
+mod pospoint_watch;
 mod printer;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -111,6 +112,8 @@ pub fn run() {
             printer::print_test_qr,
             printer::print_fiscal_receipt,
             printer::print_z_report,
+            pospoint_watch::pospoint_probe_raw,
+            pospoint_watch::pospoint_ui,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -98,6 +98,8 @@ function pospointIssue(pp: PospointHealth): SystemIssue | null {
     case 'pos-auth':
       return err('pos-auth', 'Pospoint: касса не авторизована в ФМ', 'Обратитесь в поддержку Pospoint')
     case 'down':
+      if (pp.healing) return err('down', 'Pospoint не принимает чеки', 'Касса сама включает «Режим интеграции» — подождите несколько секунд')
+      if (pp.diagnosis && pp.diagnosis.kind !== 'unknown') return err('down', pp.diagnosis.title, pp.diagnosis.action)
       return err('down', 'Pospoint не отвечает', 'Откройте программу Pospoint, войдите и включите «Режим интеграции». Уже включён — выключите и включите снова')
     case 'fm-disconnected':
       return err('fm', 'Pospoint: фискальный модуль не подключён', 'Проверьте USB-ридер ФМ')

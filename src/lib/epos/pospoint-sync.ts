@@ -6,6 +6,12 @@
  * «Режим интеграции», а после повторного входа по логину этот режим
  * выключается сам. Без проверки кассир узнал бы об этом только на чеке.
  *
+ * Не отвечает три проверки подряд — сбой. Пока он идёт, проверяем каждые
+ * 10 секунд, смотрим, что происходит на компьютере (pospoint-probe.ts), и,
+ * если Pospoint открыт, а порт никто не слушает, сами выключаем и включаем
+ * «Режим интеграции» (pospoint-heal.ts) — как кассир. Причина и исход
+ * уходят в журнал на сервер (источник 'pospoint.status').
+ *
  * Раз в 10 минут:
  *   - ключ и касса: ключ принят, касса активна, фискальный режим включён;
  *   - подключён ли фискальный модуль, какая версия апплета (от неё зависит
@@ -38,9 +44,35 @@ import {
   updatePendingAttempt,
 } from './pospoint'
 import { POSPOINT_TEST_KEY, PospointError, type PospointClient } from './pospoint-client'
+import { diagnoseAndHeal, isActionable, type HealOutcome } from './pospoint-heal'
+import {
+  pospointUi,
+  redactForLog,
+  setLastPospointDiagnosis,
+  takeSystemSnapshot,
+  uiResultForLog,
+  type PospointDiagnosis,
+} from './pospoint-probe'
 import { settlePendingAttempt } from './pospoint-settle'
 
 const HEALTH_INTERVAL_MS = 60 * 1000
+/** Пока Pospoint лежит — чаще: полоса у кассира гаснет через секунды после починки. */
+const HEALTH_INTERVAL_DOWN_MS = 10 * 1000
+/**
+ * Самопочинка: окно Pospoint смотрим не чаще раза в 3 минуты (с нажатием или
+ * без — сканирование не бесплатное и занимает очередь запросов); нажимаем не
+ * больше 3 раз за сбой и не больше 3 раз в час по всем сбоям (если Pospoint
+ * «мигает», не дёргаем его бесконечно).
+ */
+const HEAL_RETRY_MS = 3 * 60 * 1000
+const HEAL_MAX_PRESSES = 3
+const HEAL_MAX_PRESSES_PER_HOUR = 3
+/** Подробных записей о сбоях — не больше 6 в час; дальше — раз в час сводкой. */
+const INCIDENT_REPORTS_PER_HOUR = 6
+/** Пока сбой идёт, а чинить нечего, — смотреть систему не чаще раза в 15 минут. */
+const DIAG_REFRESH_MS = 15 * 60 * 1000
+/** Раз в сутки, пока всё работает, — как называется Pospoint и видно ли переключатель. */
+const IDENTITY_EVERY_MS = 24 * 60 * 60 * 1000
 const FM_INTERVAL_MS = 10 * 60 * 1000
 const UNSENT_ALARM_MS = 24 * 60 * 60 * 1000
 /** Pospoint сам шлёт чеки раз в час — вмешиваемся, только если это не помогло. */
@@ -83,6 +115,18 @@ export interface PospointHealth {
   appletVersion?: string
   /** Попыток с неизвестным исходом в журнале. */
   pending: number
+  /** Сбой подтверждён (три проверки подряд) — полоса у кассира. */
+  downConfirmed?: boolean
+  /** С какого момента (epoch ms) Pospoint не отвечает. */
+  downSince?: number | null
+  /** Что видно на компьютере: причина и что сделать. */
+  diagnosis?: PospointDiagnosis | null
+  /** Касса сейчас сама переключает «Режим интеграции». */
+  healing?: boolean
+  /** Когда Pospoint снова ответил после сбоя (epoch ms). */
+  recoveredAt?: number | null
+  /** Починила ли касса сама. */
+  autoHealed?: boolean
 }
 
 const INITIAL: PospointHealth = { state: 'unknown', checkedAt: 0, unsent: 0, unsentSince: null, pending: 0 }
@@ -96,6 +140,35 @@ let health: PospointHealth = { ...INITIAL }
 let lastFmState: PospointHealthState | null = null
 let downStreak = 0
 let ofdFailStreak = 0
+
+/** Текущий сбой: с какого момента, что видно, сколько раз чинили. */
+interface Incident {
+  since: number
+  confirmedAt: number | null
+  /** Сколько раз за этот сбой касса что-то нажала в окне Pospoint. */
+  presses: number
+  /** Когда последний раз смотрели окно Pospoint (с нажатием или без). */
+  lastUiCheckAt: number
+  lastDiagAt: number
+  /** Ушла ли первая запись в журнал. */
+  reported: boolean
+  /** Подробные записи по этому сбою идут (уложились в лимит в час). */
+  logged: boolean
+  /** Починила касса (а не кассир). */
+  autoHealed: boolean
+  /** Последний разбор сказал «снова отвечает» — перепроверить сразу. */
+  healedNow: boolean
+  diagnosis: PospointDiagnosis | null
+}
+let incident: Incident | null = null
+let healInFlight: Promise<void> | null = null
+let identityCheckedAt = 0
+/** Когда касса нажимала в окне Pospoint (по всем сбоям) — для лимита в час. */
+const pressTimes: number[] = []
+/** Подробные записи о сбоях (по всем сбоям) — для лимита в час. */
+const reportTimes: number[] = []
+/** «Проверить» у кассира: свежий разбор сразу, не дожидаясь пауз. */
+let forceRecheck = false
 let lastOfdFlushAt = 0
 const lastLogAt = new Map<string, number>()
 
@@ -108,11 +181,16 @@ function setState(state: PospointHealthState, patch: Partial<PospointHealth> = {
 }
 
 /** error на сервер — не чаще раза в час на тему. */
-async function errorHourly(topic: string, message: string, details?: Record<string, unknown>): Promise<void> {
+async function errorHourly(
+  topic: string,
+  message: string,
+  details?: Record<string, unknown>,
+  source: 'fiscalize' | 'pospoint.status' = 'fiscalize',
+): Promise<void> {
   const now = Date.now()
   if (now - (lastLogAt.get(topic) ?? 0) < LOG_EVERY_MS) return
   lastLogAt.set(topic, now)
-  await log.error('fiscalize', message, details)
+  await log.error(source, message, details)
 }
 
 /** Касса работает через Pospoint и ключ годится? Иначе — состояние для панели. */
@@ -167,19 +245,41 @@ export function runPospointHealthOnce(): Promise<void> {
     // Число незавершённых попыток — с каждой короткой проверкой (одно чтение
     // настройки), чтобы панель не отставала на 10 минут.
     const pending = (await listPendingAttempts().catch(() => [])).length
-    if (await client.health()) {
+    const onHealthy = async () => {
       downStreak = 0
-      if (!STICKY.includes(health.state)) setState(lastFmState ?? 'up', { pending })
-      else health = { ...health, pending }
+      const cleared = { pending, downConfirmed: false, downSince: null, diagnosis: null, healing: false }
+      if (!STICKY.includes(health.state)) setState(lastFmState ?? 'up', cleared)
+      else health = { ...health, ...cleared }
+      await closeIncident()
+    }
+    if (await client.health()) {
+      forceRecheck = false
+      await onHealthy()
+      await learnIdentity(client)
       return
     }
     downStreak++
-    setState('down', { pending })
-    if (downStreak >= DOWN_LOG_AFTER) {
-      await errorHourly(
-        'down',
-        'Pospoint не отвечает: программа закрыта, не выполнен вход или не работает «Режим интеграции» (выключить и включить снова) — чеки не пробиваются',
-      )
+    if (!incident) {
+      incident = {
+        since: Date.now(),
+        confirmedAt: null,
+        presses: 0,
+        lastUiCheckAt: 0,
+        lastDiagAt: 0,
+        reported: false,
+        logged: false,
+        autoHealed: false,
+        healedNow: false,
+        diagnosis: null,
+      }
+    }
+    const confirmed = downStreak >= DOWN_LOG_AFTER
+    setState('down', { pending, downConfirmed: confirmed, downSince: incident.since, diagnosis: incident.diagnosis })
+    if (confirmed) {
+      incident.confirmedAt ??= Date.now()
+      await handleDown(client, incident)
+      // Починили (или ожил сам, пока смотрели) — полосу гасим сразу, а не через 10 секунд.
+      if (incident?.healedNow && (await client.health())) await onHealthy()
     }
   })()
     .catch(() => {})
@@ -187,6 +287,248 @@ export function runPospointHealthOnce(): Promise<void> {
       healthInFlight = null
     })
   return healthInFlight
+}
+
+// ── Сбой: причина, самопочинка, восстановление ─────────────────────────────
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+
+function pospointPort(client: PospointClient): number {
+  try {
+    return Number(new URL(client.baseUrl).port) || 6461
+  } catch {
+    return 6461
+  }
+}
+
+async function autoHealEnabled(): Promise<boolean> {
+  return (await getSetting(SettingKey.PospointAutoHeal).catch(() => null)) !== 'false'
+}
+
+async function knownPospointProcess(): Promise<string | null> {
+  const v = ((await getSetting(SettingKey.PospointProcess).catch(() => null)) ?? '').trim()
+  return v || null
+}
+
+/** Сколько отметок за последний час (старые — выбрасываем). */
+function withinLastHour(times: number[], now: number): number {
+  while (times.length > 0 && now - times[0]! > 60 * 60 * 1000) times.shift()
+  return times.length
+}
+
+/** «Pospoint не отвечает: <причина> — чеки не пробиваются» (без повтора, когда причина не видна). */
+function downMessage(d: PospointDiagnosis): string {
+  return d.kind === 'unknown'
+    ? 'Pospoint не отвечает — чеки не пробиваются'
+    : `Pospoint не отвечает: ${d.title} — чеки не пробиваются`
+}
+
+/** Подробности сбоя для журнала: без пользователя Windows и текстов окна. */
+function incidentDetails(inc: Incident, outcome: HealOutcome, event: string, d = outcome.diagnosis): Record<string, unknown> {
+  return {
+    event,
+    since: Math.floor(inc.since / 1000),
+    kind: d.kind,
+    presses: inc.presses,
+    uptimeMin: d.uptimeSec != null ? Math.round(d.uptimeSec / 60) : null,
+    pospoint: d.pospoint.map((p) => ({ name: redactForLog(p.name), title: redactForLog(p.title), hung: p.hung })),
+    portListeners: d.portListeners.map((l) => ({ addr: l.addr, port: l.port, name: redactForLog(l.name) })),
+    pospointListeners: d.pospointListeners.slice(0, 10).map((l) => ({ addr: l.addr, port: l.port })),
+    steps: outcome.steps.map((x) => redactForLog(x, 200)),
+    ui: uiResultForLog(outcome.ui),
+    ...(outcome.leftUnsure ? { leftUnsure: true } : {}),
+    ...(d.error ? { probeError: redactForLog(d.error, 200) } : {}),
+  }
+}
+
+/**
+ * Сбой подтверждён: посмотреть, что на компьютере, и, если можно, починить.
+ * Идёт в очереди запросов к кассе (client.exclusive): не начнётся посреди
+ * чека, и чек кассира подождёт, пока не закончится. Не бросает.
+ */
+async function handleDown(client: PospointClient, inc: Incident): Promise<void> {
+  if (healInFlight) return healInFlight
+  const now = Date.now()
+  const force = forceRecheck
+  forceRecheck = false
+  const healDue =
+    (await autoHealEnabled()) &&
+    !isPospointForegroundBusy() &&
+    inc.presses < HEAL_MAX_PRESSES &&
+    withinLastHour(pressTimes, now) < HEAL_MAX_PRESSES_PER_HOUR &&
+    (force || now - inc.lastUiCheckAt >= HEAL_RETRY_MS)
+  const diagDue = force || !inc.diagnosis || now - inc.lastDiagAt >= DIAG_REFRESH_MS
+  if (!healDue && !diagDue) {
+    if (inc.diagnosis) {
+      await errorHourly(
+        'down',
+        downMessage(inc.diagnosis),
+        { event: 'down', since: Math.floor(inc.since / 1000), kind: inc.diagnosis.kind, presses: inc.presses },
+        'pospoint.status',
+      )
+    }
+    return
+  }
+  healInFlight = (async () => {
+    // Окно смотрим не чаще раза в 3 минуты — и когда нажимать было нечего.
+    if (healDue) inc.lastUiCheckAt = now
+    const knownProcess = await knownPospointProcess()
+    const port = pospointPort(client)
+    const outcome = await client.exclusive(() =>
+      diagnoseAndHeal(
+        {
+          snapshot: takeSystemSnapshot,
+          ui: (mode, pids, target) => pospointUi(mode, pids, port, target),
+          health: () => client.health(),
+          sleep,
+          port,
+          knownProcess,
+          // «Касса сама включает…» — только когда правда есть что нажать.
+          onActing: () => {
+            health = { ...health, healing: true }
+          },
+        },
+        { allowUi: healDue },
+      ),
+    )
+    if (incident !== inc) return // пока смотрели, Pospoint ожил — сбой уже закрыт
+    let d = outcome.diagnosis
+    if (outcome.leftUnsure) {
+      d = {
+        ...d,
+        title: 'Pospoint: «Режим интеграции» мог остаться выключенным',
+        action: 'Проверьте значок «Режим интеграции» вверху Pospoint и включите его, если выключен.',
+      }
+    }
+    inc.diagnosis = d
+    inc.lastDiagAt = Date.now()
+    setLastPospointDiagnosis(d)
+    if (outcome.attempted) {
+      inc.presses++
+      pressTimes.push(Date.now())
+    }
+    const fixedByUs = outcome.attempted && outcome.healed
+    if (fixedByUs) inc.autoHealed = true
+    inc.healedNow = outcome.healed
+    health = { ...health, healing: false, diagnosis: d }
+
+    if (!inc.reported) {
+      inc.reported = true
+      inc.logged = withinLastHour(reportTimes, Date.now()) < INCIDENT_REPORTS_PER_HOUR
+      if (inc.logged) reportTimes.push(Date.now())
+      if (fixedByUs) {
+        // Починили сразу — это не ошибка для кассира, но причину видим.
+        if (inc.logged) {
+          await log.info(
+            'pospoint.status',
+            `Pospoint не принимал чеки (${d.title}) — касса сама включила «Режим интеграции»`,
+            incidentDetails(inc, outcome, 'healed', d),
+          )
+        }
+      } else if (inc.logged) {
+        lastLogAt.set('down', Date.now())
+        await log.error('pospoint.status', downMessage(d), incidentDetails(inc, outcome, 'down', d))
+      } else {
+        await errorHourly('down', downMessage(d), incidentDetails(inc, outcome, 'down', d), 'pospoint.status')
+      }
+    } else if (outcome.attempted) {
+      if (fixedByUs) {
+        if (inc.logged) {
+          await log.info('pospoint.status', 'Pospoint: касса сама включила «Режим интеграции»', incidentDetails(inc, outcome, 'healed', d))
+        }
+      } else {
+        await log.error(
+          'pospoint.status',
+          `Pospoint: включить «Режим интеграции» автоматически не удалось (попытка ${inc.presses}) — ${d.title}`,
+          incidentDetails(inc, outcome, 'heal-failed', d),
+        )
+      }
+    } else {
+      await errorHourly('down', downMessage(d), incidentDetails(inc, outcome, 'down', d), 'pospoint.status')
+    }
+  })()
+    .catch(async (e) => {
+      await log
+        .warn('fiscalize', `Pospoint: разбор сбоя не удался: ${e instanceof Error ? e.message : String(e)}`)
+        .catch(() => {})
+    })
+    .finally(() => {
+      healInFlight = null
+      health = { ...health, healing: false }
+    })
+  return healInFlight
+}
+
+/** Pospoint снова отвечает: закрыть сбой; подтверждённый — в журнал. */
+async function closeIncident(): Promise<void> {
+  const inc = incident
+  if (!inc) return
+  incident = null
+  setLastPospointDiagnosis(null)
+  if (!inc.confirmedAt) return // одиночный сбой проверки — не событие
+  const minutes = Math.max(1, Math.round((Date.now() - inc.since) / 60_000))
+  health = { ...health, recoveredAt: Date.now(), autoHealed: inc.autoHealed }
+  if (!inc.logged) return // сбоев за час слишком много — подробности не пишем
+  await log
+    .info(
+      'pospoint.status',
+      inc.autoHealed
+        ? `Pospoint снова принимает чеки — починила касса (простой ${minutes} мин)`
+        : `Pospoint снова принимает чеки (простой ${minutes} мин)`,
+      {
+        event: 'up',
+        since: Math.floor(inc.since / 1000),
+        minutes,
+        autoHealed: inc.autoHealed,
+        presses: inc.presses,
+        kind: inc.diagnosis?.kind ?? null,
+      },
+    )
+    .catch(() => {})
+}
+
+/**
+ * Раз в сутки, пока Pospoint работает: запомнить, как называется его
+ * программа (владелец порта), и посмотреть — без нажатий, — видит ли касса
+ * переключатель «Режим интеграции». В журнал на сервер: так заранее видно,
+ * сможет ли касса починить Pospoint сама. Не бросает.
+ */
+async function learnIdentity(client: PospointClient): Promise<void> {
+  if (Date.now() - identityCheckedAt < IDENTITY_EVERY_MS) return
+  identityCheckedAt = Date.now()
+  try {
+    const snap = await takeSystemSnapshot()
+    if (!snap.supported) return
+    const port = pospointPort(client)
+    const owner = snap.listeners.find((l) => l.port === port)
+    const proc = owner ? snap.processes.find((p) => p.pid === owner.pid) : undefined
+    if (!owner || !proc) return
+    const prev = await knownPospointProcess()
+    if (prev !== proc.name) await setSetting(SettingKey.PospointProcess, proc.name).catch(() => {})
+    // Только смотрим, ничего не нажимаем; и не во время чека.
+    const ui =
+      (await autoHealEnabled()) && !isPospointForegroundBusy() ? await pospointUi('find', [owner.pid], port) : null
+    const usable = ui ? ui.candidates.filter(isActionable) : []
+    const seen =
+      ui == null
+        ? 'не проверяли'
+        : usable.length === 1
+          ? `виден (${usable[0]!.pattern}${usable[0]!.state ? `, ${usable[0]!.state}` : ''})`
+          : `не найден (${usable.length} из ${ui.candidates.length})`
+    await log.info('pospoint.status', `Pospoint на этом компьютере: ${redactForLog(proc.name)}; переключатель «Режим интеграции» ${seen}`, {
+      event: 'identity',
+      process: redactForLog(proc.name),
+      title: redactForLog(proc.title),
+      listeners: snap.listeners
+        .filter((l) => l.pid === owner.pid)
+        .slice(0, 10)
+        .map((l) => ({ addr: l.addr, port: l.port })),
+      uptimeMin: snap.uptimeSec != null ? Math.round(snap.uptimeSec / 60) : null,
+      ui: uiResultForLog(ui),
+    })
+  } catch {
+    // Наблюдение — не повод мешать проверке.
+  }
 }
 
 async function loadUnsentSince(): Promise<number | null> {
@@ -358,15 +700,25 @@ export function runPospointFmOnce(): Promise<void> {
   return fmInFlight
 }
 
-let healthTimer: ReturnType<typeof setInterval> | null = null
+let started = false
+let healthTimer: ReturnType<typeof setTimeout> | null = null
 let fmTimer: ReturnType<typeof setInterval> | null = null
+
+/** Следующая проверка: раз в минуту, а пока Pospoint лежит — каждые 10 секунд. */
+function scheduleHealth(): void {
+  if (!started) return
+  const delay = health.state === 'down' ? HEALTH_INTERVAL_DOWN_MS : HEALTH_INTERVAL_MS
+  healthTimer = setTimeout(() => {
+    void runPospointHealthOnce().finally(scheduleHealth)
+  }, delay)
+}
 
 /** Запустить наблюдение. Идемпотентно; на других бэкендах проверки сразу выходят. */
 export function ensurePospointSyncStarted(): void {
-  if (healthTimer) return
-  void runPospointHealthOnce()
+  if (started) return
+  started = true
+  void runPospointHealthOnce().finally(scheduleHealth)
   void runPospointFmOnce()
-  healthTimer = setInterval(() => void runPospointHealthOnce(), HEALTH_INTERVAL_MS)
   fmTimer = setInterval(() => void runPospointFmOnce(), FM_INTERVAL_MS)
 }
 
@@ -379,6 +731,16 @@ export function kickPospointSync(opts: { fm?: boolean } = {}): void {
   void runPospointHealthOnce().then(() => (opts.fm === false ? undefined : runPospointFmOnce()))
 }
 
+/**
+ * «Проверить» у кассира: перепроверить сейчас; если сбой подтверждён —
+ * разобрать заново и, если можно, сразу попробовать починить (не ждать
+ * 3 минуты между попытками; лимиты на число нажатий остаются).
+ */
+export function recheckPospointNow(): Promise<void> {
+  forceRecheck = true
+  return runPospointHealthOnce()
+}
+
 /** Для тестов. */
 export function _resetPospointHealthForTests(): void {
   health = { ...INITIAL }
@@ -387,7 +749,15 @@ export function _resetPospointHealthForTests(): void {
   ofdFailStreak = 0
   lastOfdFlushAt = 0
   lastLogAt.clear()
-  if (healthTimer) clearInterval(healthTimer)
+  incident = null
+  healInFlight = null
+  identityCheckedAt = 0
+  pressTimes.length = 0
+  reportTimes.length = 0
+  forceRecheck = false
+  setLastPospointDiagnosis(null)
+  started = false
+  if (healthTimer) clearTimeout(healthTimer)
   if (fmTimer) clearInterval(fmTimer)
   healthTimer = null
   fmTimer = null

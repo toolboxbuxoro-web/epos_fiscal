@@ -17,6 +17,11 @@ export type LogSource =
   | 'inventory.retry'
   | 'inventory.housekeeping'
   | 'sales-sync'
+  /**
+   * Состояние программы Pospoint: сбой и его причина, самопочинка,
+   * восстановление. Уходит на сервер любого уровня (см. listUnsentLogsForServer).
+   */
+  | 'pospoint.status'
 
 export interface LogRow {
   id: number
@@ -157,7 +162,9 @@ export async function vacuumOldLogs(daysToKeep = 7): Promise<void> {
  * Выбрать unsent error-логи для отправки на сервер.
  *
  * Только level='error' — info/debug/warn оставляем локальными чтобы
- * не засорять сетевой трафик и хранилище. Сортировка по ts ASC чтобы
+ * не засорять сетевой трафик и хранилище. Исключение — источник
+ * 'pospoint.status' (сбой Pospoint, самопочинка, восстановление): по нему
+ * видно, сработала ли самопочинка, а это не ошибки. Сортировка по ts ASC чтобы
  * сначала отправить старые (FIFO порядок для админа на сервере).
  *
  * Лимит — батч-размер flusher'а (по умолчанию 50). Если ошибок
@@ -169,7 +176,7 @@ export async function listUnsentLogsForServer(limit = 50): Promise<LogRow[]> {
     `SELECT id, ts, level, source, message, details, sent_to_server
      FROM logs
      WHERE sent_to_server = 0
-       AND level IN ('error')
+       AND (level IN ('error') OR source = 'pospoint.status')
      ORDER BY ts ASC, id ASC
      LIMIT $1`,
     [limit],

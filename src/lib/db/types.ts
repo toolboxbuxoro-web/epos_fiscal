@@ -276,6 +276,18 @@ export const SettingKey = {
    * ФМ. Сбрасывается при переключении программы фискализации.
    */
   PospointFmHandedOver: 'fiscal.pospoint_fm_handed_over',
+  /**
+   * Самопочинка: когда Pospoint открыт, а приём чеков выключен (порт 6461
+   * никто не слушает), касса сама выключает и включает «Режим интеграции».
+   * По умолчанию включена; 'false' — только подсказка кассиру.
+   */
+  PospointAutoHeal: 'fiscal.pospoint_auto_heal',
+  /**
+   * Имя программы Pospoint на этом компьютере («Pospoint.exe») — запоминаем,
+   * когда она работает (владелец порта 6461). По нему при сбое отличаем
+   * «закрыта» от «открыта, но не принимает чеки».
+   */
+  PospointProcess: 'fiscal.pospoint_process',
 } as const
 
 export type SettingKey = (typeof SettingKey)[keyof typeof SettingKey]

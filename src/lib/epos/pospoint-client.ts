@@ -347,6 +347,15 @@ export class PospointClient {
     this.baseUrl = normalizePospointBaseUrl(opts.baseUrl)
   }
 
+  /**
+   * Выполнить `task` в очереди запросов к этой кассе, как фоновый запрос:
+   * он не начнётся посреди чека, и ни один чек не уйдёт, пока он идёт.
+   * Для самопочинки «Режима интеграции» (pospoint-heal.ts).
+   */
+  exclusive<T>(task: () => Promise<T>): Promise<T> {
+    return schedule(this.baseUrl, true, task)
+  }
+
   /** Сервер жив? Отвечает сразу, даже когда касса занята чеком; ФМ не проверяет. */
   async health(timeoutMs = 5_000): Promise<boolean> {
     const f = this.opts.fetchImpl ?? fetch

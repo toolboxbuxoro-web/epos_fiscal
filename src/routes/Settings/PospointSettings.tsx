@@ -14,7 +14,7 @@
  */
 
 import { useEffect, useState } from 'react'
-import { getSetting, listEsfItems, SettingKey } from '@/lib/db'
+import { getSetting, listEsfItems, setSetting, SettingKey } from '@/lib/db'
 import { log } from '@/lib/log'
 import { calculateSellingPrice } from '@/lib/matcher/strategies'
 import {
@@ -60,6 +60,7 @@ export function PospointSettings({ url, apiKey, onUrl, onKey }: Props) {
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState('')
   const [pending, setPending] = useState<Array<[string, PendingAttempt]>>([])
+  const [autoHeal, setAutoHeal] = useState(true)
 
   async function reloadPending() {
     setPending(await listPendingAttempts().catch(() => []))
@@ -67,7 +68,16 @@ export function PospointSettings({ url, apiKey, onUrl, onKey }: Props) {
 
   useEffect(() => {
     void reloadPending()
+    void getSetting(SettingKey.PospointAutoHeal)
+      .then((v) => setAutoHeal(v !== 'false'))
+      .catch(() => {})
   }, [])
+
+  async function toggleAutoHeal(on: boolean) {
+    setAutoHeal(on)
+    await setSetting(SettingKey.PospointAutoHeal, on ? 'true' : 'false').catch(() => {})
+    await log.info('ui', `Pospoint: самопочинка «Режима интеграции» ${on ? 'включена' : 'выключена'}`)
+  }
 
   async function check() {
     setBusy(true)
@@ -225,6 +235,21 @@ export function PospointSettings({ url, apiKey, onUrl, onKey }: Props) {
         </Button>
       </div>
       {msg && <div className="col-span-1 md:col-span-2 text-xs text-ink-muted">{msg}</div>}
+      <label className="col-span-1 md:col-span-2 flex items-start gap-2 text-sm">
+        <input
+          type="checkbox"
+          className="mt-0.5 h-4 w-4 shrink-0 accent-primary"
+          checked={autoHeal}
+          onChange={(e) => void toggleAutoHeal(e.target.checked)}
+        />
+        <span>
+          Сам включать «Режим интеграции», если Pospoint перестал принимать чеки
+          <span className="mt-0.5 block text-xs text-ink-muted">
+            Когда Pospoint открыт, а приём чеков выключен (порт 6461 никто не слушает), касса сама выключает и
+            включает «Режим интеграции» — как кассир. Пока идёт чек, ничего не трогает.
+          </span>
+        </span>
+      </label>
 
       {pending.length > 0 && (
         <div className="col-span-1 md:col-span-2 rounded-md border border-warning/30 bg-warning-soft p-3 text-xs">

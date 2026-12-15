@@ -15,6 +15,7 @@ import { cn } from '@/lib/cn'
 import { signOut } from '@/lib/inventory'
 import { getSetting, SettingKey } from '@/lib/db'
 import { SystemStatusPanel } from './SystemStatusPanel'
+import { PospointBanner } from './PospointBanner'
 import { TestModeBanner, TestModeDot } from './TestModeBanner'
 import { UpdateBanner } from './UpdateBanner'
 import { DevMarker } from './DevMarker'
@@ -148,6 +149,7 @@ export default function Layout() {
       {/* Outlet */}
       <main className="flex-1 overflow-auto bg-canvas">
         <UpdateBanner />
+        <PospointBanner />
         <TestModeBanner />
         <div className="mx-auto max-w-6xl px-6 py-6">
           <Outlet />
