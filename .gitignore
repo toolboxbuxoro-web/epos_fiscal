@@ -45,3 +45,9 @@ Thumbs.db
 *.db-wal
 clean-prikhody-*.xlsx
 *.xlsx
+
+# Claude Code: личные настройки и черновики. Правила, навыки и хуки — коммитим.
+.claude/settings.local.json
+.claude/launch.json
+.claude/wip/
+.claude/worktrees/
