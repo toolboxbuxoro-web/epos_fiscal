@@ -13,6 +13,7 @@
  */
 
 import { getDb } from '@/lib/db/client'
+import { isPospointForegroundBusy } from '@/lib/epos/pospoint'
 import { log } from '@/lib/log'
 import {
   deletePendingByIds,
@@ -215,8 +216,13 @@ export async function retryUnconsumePending(): Promise<{
  *
  * NB: на сервере всё равно через 5 мин истечёт TTL, но мы это сделаем
  * раньше + явно (audit trail).
+ *
+ * Пока идёт чек Pospoint, не трогаем: по схеме «Автоввод» кассир оформляет его
+ * до получаса, и резерв старше 10 минут — его. Отпустим — чек пробьётся, а
+ * остаток не спишется.
  */
 export async function releaseStaleReserved(): Promise<{ released: number }> {
+  if (isPospointForegroundBusy()) return { released: 0 }
   const client = await getInventoryClient()
   if (!client) return { released: 0 }
 

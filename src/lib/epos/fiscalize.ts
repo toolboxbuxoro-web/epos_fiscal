@@ -1241,7 +1241,7 @@ async function confirmRemote(reservations: ReservationInfo[], fiscal_sign: strin
     } else {
       // Это плохой сценарий: фискальный чек в ОФД, но сервер inventory отказал.
       // Оставляем pending — админ разберёт. retry-механизм попробует ещё раз.
-      await log.warn('fiscalize', `Inventory confirm failed (code=${resp.code})`, resp)
+      await log.error('fiscalize', `Чек пробит, а остаток на сервере не списан (code=${resp.code})`, resp)
     }
   } catch (e) {
     // Сетевая ошибка — pending остаётся со status='fiscal-ok'. На старте

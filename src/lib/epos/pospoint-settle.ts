@@ -99,23 +99,26 @@ export interface PendingReview {
   lines: number
   /** Что прибавилось в смене; null — сравнить нельзя. */
   delta: ShiftDelta | null
-  verdict: 'moved' | 'still' | 'unknown'
+  /**
+   * found — прибавился ровно один чек на ту же сумму; moved — что-то
+   * прибавилось; still — ничего; unknown — сравнить нельзя.
+   */
+  verdict: 'found' | 'moved' | 'still' | 'unknown'
 }
 
 async function review(payCheckNumber: string, pending: PendingAttempt) {
   const { delta, after } = await pospointEvidence(await getPospointClient(), pending)
-  // Pospoint сам сказал «уже пробит» (fmMaySigned) — чек мог появиться раньше,
-  // чем мы запомнили счётчики: «не прибавилось» тогда ничего не доказывает.
-  const verdict: PendingReview['verdict'] =
-    delta && delta.count > 0 ? 'moved' : delta && !pending.fmMaySigned ? 'still' : 'unknown'
-  const info: PendingReview = {
-    payCheckNumber,
-    kind: pending.kind,
-    at: pending.at,
-    ...attemptTotals(pending.requestJson),
-    delta,
-    verdict,
+  const totals = attemptTotals(pending.requestJson)
+  let verdict: PendingReview['verdict'] = 'unknown'
+  if (delta && delta.count > 0) {
+    const same = delta.count === 1 && Math.abs(delta.cash + delta.card - totals.cash - totals.card) <= 1
+    verdict = same ? 'found' : 'moved'
+  } else if (delta && !pending.fmMaySigned) {
+    // fmMaySigned: Pospoint сам сказал «уже пробит» — чек мог появиться раньше,
+    // чем мы запомнили счётчики, и «не прибавилось» ничего не доказывает.
+    verdict = 'still'
   }
+  const info: PendingReview = { payCheckNumber, kind: pending.kind, at: pending.at, ...totals, delta, verdict }
   return { info, after }
 }
 
@@ -128,47 +131,66 @@ export async function reviewPendingAttempt(payCheckNumber: string): Promise<Pend
 /**
  * Кассир посмотрел в Pospoint и ответил, оформлен ли чек.
  *
- * Его слово сверяем с X-отчётом: «оформлен» не примем, если в смене не
- * прибавилось ни одного чека, «чека нет» — если прибавилось или сравнить не с
- * чем: ошибка здесь — второй чек в ОФД. Тогда попытку снимает администратор
- * (Настройки → Pospoint).
+ * Его слово сверяем с X-отчётом. Отчёт говорит обратное — не примем: «оформлен»,
+ * когда не прибавилось ни одного чека, и «чека нет», когда прибавился ровно
+ * один на ту же сумму (ошибка здесь — второй чек в ОФД). Отчёт ничего не
+ * доказывает — нужен повторный ответ (`sure`): кассир ещё раз сверил чеки в
+ * Pospoint. Совсем не принять нельзя: «Чек по сумме» стоял бы до
+ * администратора, а кассир жал бы ту кнопку, которая нажимается. Такое решение
+ * видно в журнале на сервере. Исключение — касса сама сказала, что чек мог быть
+ * подписан (`fmMaySigned`): «чека нет» тогда решает только администратор.
  */
-export async function decidePendingByHand(payCheckNumber: string, decision: 'done' | 'absent'): Promise<SettleResult> {
+export async function decidePendingByHand(
+  payCheckNumber: string,
+  decision: 'done' | 'absent',
+  opts: { sure?: boolean } = {},
+): Promise<SettleResult> {
   const pending = await getPendingAttempt(payCheckNumber)
   if (!pending) return { status: 'none' }
   if (pending.answer) return settlePendingAttempt(payCheckNumber)
   const what = pending.kind === 'sale' ? 'чек' : 'возврат'
   const source = pending.kind === 'sale' ? 'fiscalize' : 'refund'
   const { info, after } = await review(payCheckNumber, pending)
+  const facts = { verdict: info.verdict, delta: info.delta, at: new Date(pending.at).toISOString() }
 
-  if (decision === 'absent') {
-    if (info.verdict !== 'still') {
-      throw new PospointUserError(
-        info.verdict === 'moved'
-          ? `С момента отправки в Pospoint появились новые ${pending.kind === 'sale' ? 'чеки' : 'возвраты'} — возможно, один из них этот. Сверьте сумму и время в Pospoint. Если это точно другой, попытку снимет администратор: Настройки → Pospoint.`
-          : `Проверить по отчёту смены не удалось. Повторите, когда Pospoint ответит; если ${what}а точно нет, попытку снимет администратор: Настройки → Pospoint.`,
-      )
-    }
-    await clearPendingAttempt(payCheckNumber)
-    await log.warn(source, `Pospoint: кассир ответил, что ${what} ${payCheckNumber} не оформлен, — попытка снята`, {
-      at: new Date(pending.at).toISOString(),
-    })
-    return { status: 'cleared' }
+  if (decision === 'absent' && info.verdict === 'found') {
+    throw new PospointUserError(
+      `В Pospoint за это время появился ровно один ${what}, и на ту же сумму — это он. Если вы уверены, что другой, попытку снимет администратор: Настройки → Pospoint.`,
+    )
   }
-
-  if (info.verdict === 'still') {
+  if (decision === 'done' && info.verdict === 'still') {
     throw new PospointUserError(
       `С момента отправки Pospoint не пробил ни одного ${what}а. Нажмите «Оплатить» в Pospoint, дождитесь печати и ответьте снова.`,
     )
+  }
+  if (decision === 'absent' && pending.fmMaySigned) {
+    throw new PospointUserError(
+      `Касса сообщила, что ${what} мог быть пробит. Сверьте его в Pospoint и на soliq.uz; если его точно нет, попытку снимет администратор: Настройки → Pospoint.`,
+    )
+  }
+  const proven = info.verdict === (decision === 'done' ? 'found' : 'still')
+  if (!proven && !opts.sure) {
+    throw new PospointUserError(`По отчёту смены это не подтвердилось. Сверьте список чеков в Pospoint и ответьте ещё раз.`)
+  }
+
+  if (decision === 'absent') {
+    await clearPendingAttempt(payCheckNumber)
+    await log[proven ? 'warn' : 'error'](
+      source,
+      `Pospoint: кассир ответил, что ${what} ${payCheckNumber} не оформлен, — попытка снята${proven ? '' : '; отчёт смены этого не подтвердил, сверьте в Pospoint'}`,
+      facts,
+    )
+    return { status: 'cleared' }
   }
   // Номера чека в Pospoint мы не знаем (0) — возврат по нему оформляют в Pospoint.
   const answer: PospointReceiptAnswer = { id: 0, time: pending.at, fiscalSign: pospointSignOf(payCheckNumber) }
   const result = withShiftResult(pending, answer, info.delta, after)
   await updatePendingAttempt(payCheckNumber, result.attempt)
-  await log.warn(source, `Pospoint: кассир подтвердил, что ${what} ${payCheckNumber} оформлен, — сохраняю`, {
-    verdict: info.verdict,
-    delta: info.delta,
-  })
+  await log[proven ? 'warn' : 'error'](
+    source,
+    `Pospoint: кассир подтвердил, что ${what} ${payCheckNumber} оформлен, — сохраняю${proven ? '' : '; отчёт смены этого не подтвердил, сверьте в Pospoint'}`,
+    facts,
+  )
   if (result.warning) {
     await log.error(source, `🚨 Pospoint: ${what} ${payCheckNumber} оформлен на другую сумму, чем отправляла касса`, {
       sent: attemptTotals(pending.requestJson),

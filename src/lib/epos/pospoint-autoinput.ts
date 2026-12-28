@@ -32,6 +32,11 @@ export function isPospointSign(sign: string | null | undefined): boolean {
   return !!sign && sign.startsWith(SIGN_PREFIX)
 }
 
+/** Номер документа из нашего ключа. */
+export function payCheckOfPospointSign(sign: string): string {
+  return sign.slice(SIGN_PREFIX.length)
+}
+
 /** Признак для экрана: наш ключ кассиру ни о чём не говорит. */
 export function displayFiscalSign(sign: string): string {
   return isPospointSign(sign) ? 'в Pospoint' : sign

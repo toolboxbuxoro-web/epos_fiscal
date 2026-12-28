@@ -27,7 +27,8 @@ import { tiyinToSumDisplay } from '@/lib/format'
  *   - Пока чек там — окно поверх программы: что сделать и на какую сумму.
  *     Второй чек в это время не пробить.
  *   - Ответа не дождались — окно «Оформлен ли чек?»: кассир смотрит в Pospoint
- *     и отвечает, касса сверяет его ответ с отчётом смены.
+ *     и отвечает, касса сверяет его ответ с отчётом смены. Отчёт не
+ *     подтверждает — переспрашиваем.
  *   - Не ответил — полоса сверху всех страниц, пока не разберёт.
  */
 export function PospointAutoInput() {
@@ -133,10 +134,13 @@ function ResolveDialog({ payCheckNumber }: { payCheckNumber: string }) {
   const [info, setInfo] = useState<PendingReview | null>(null)
   const [busy, setBusy] = useState<'load' | 'done' | 'absent' | null>('load')
   const [error, setError] = useState<string | null>(null)
+  /** Отчёт смены ответ не подтверждает — кассир должен повторить его явно. */
+  const [confirming, setConfirming] = useState<'done' | 'absent' | null>(null)
 
   const load = useCallback(async () => {
     setBusy('load')
     setError(null)
+    setConfirming(null)
     try {
       const r = await reviewPendingAttempt(payCheckNumber)
       if (r) setInfo(r)
@@ -152,11 +156,16 @@ function ResolveDialog({ payCheckNumber }: { payCheckNumber: string }) {
     void load()
   }, [load])
 
-  async function decide(decision: 'done' | 'absent') {
+  async function decide(decision: 'done' | 'absent', sure = false) {
+    if (!sure && info?.verdict !== (decision === 'done' ? 'found' : 'still')) {
+      setError(null)
+      setConfirming(decision)
+      return
+    }
     setBusy(decision)
     setError(null)
     try {
-      const r = await decidePendingByHand(payCheckNumber, decision)
+      const r = await decidePendingByHand(payCheckNumber, decision, { sure })
       const text = describeSettleResult(r)
       if (r.status === 'saved' || r.status === 'cleared' || r.status === 'none') {
         toast.success(r.status === 'cleared' ? 'Прошлая попытка снята — можно пробивать заново.' : text, {
@@ -169,6 +178,10 @@ function ResolveDialog({ payCheckNumber }: { payCheckNumber: string }) {
         setError(text)
       }
     } catch (e) {
+      // Пока кассир думал, отчёт мог измениться — показываем свежий.
+      const fresh = await reviewPendingAttempt(payCheckNumber).catch(() => null)
+      if (fresh) setInfo(fresh)
+      setConfirming(null)
       setError(formatErrorForUser(e))
     } finally {
       setBusy(null)
@@ -189,6 +202,16 @@ function ResolveDialog({ payCheckNumber }: { payCheckNumber: string }) {
       title={`Оформлен ли ${what}?`}
       description="Посмотрите в Pospoint список чеков за сегодня и ответьте."
       footer={
+        confirming ? (
+          <>
+            <Button variant="ghost" disabled={!!busy} onClick={() => setConfirming(null)}>
+              Назад
+            </Button>
+            <Button variant="primary" loading={!!busy} onClick={() => void decide(confirming, true)}>
+              {confirming === 'done' ? `Да, ${what} там есть` : `Да, ${sale ? 'чека' : 'возврата'} там нет`}
+            </Button>
+          </>
+        ) : (
         <>
           <Button
             variant="ghost"
@@ -202,7 +225,7 @@ function ResolveDialog({ payCheckNumber }: { payCheckNumber: string }) {
           <Button
             variant="secondary"
             loading={busy === 'absent'}
-            disabled={!!busy || info?.verdict !== 'still'}
+            disabled={!!busy || !info || info.verdict === 'found'}
             onClick={() => void decide('absent')}
           >
             {sale ? 'Чека' : 'Возврата'} нет, предчек удалён
@@ -216,6 +239,7 @@ function ResolveDialog({ payCheckNumber }: { payCheckNumber: string }) {
             {sale ? 'Чек оформлен' : 'Возврат оформлен'}
           </Button>
         </>
+        )
       }
     >
       <div className="space-y-3 text-body text-ink">
@@ -227,7 +251,7 @@ function ResolveDialog({ payCheckNumber }: { payCheckNumber: string }) {
                 {payLabel(info.cash, info.card)}, отправлен {new Date(info.at).toLocaleString('ru-RU')}
               </span>
             </div>
-            <Evidence info={info} />
+            {confirming ? <ConfirmText info={info} decision={confirming} /> : <Evidence info={info} />}
           </>
         )}
         {error && <div className="text-danger">{error}</div>}
@@ -250,9 +274,9 @@ function Evidence({ info }: { info: PendingReview }) {
       </p>
     )
   }
-  if (info.verdict === 'moved' && info.delta) {
+  if (info.delta && info.verdict !== 'unknown') {
     const got = info.delta.cash + info.delta.card
-    const same = info.delta.count === 1 && Math.abs(got - info.cash - info.card) <= 1
+    const same = info.verdict === 'found'
     return (
       <p>
         По отчёту смены с тех пор {sale ? 'пробито чеков' : 'оформлено возвратов'}: {info.delta.count}, на{' '}
@@ -266,6 +290,23 @@ function Evidence({ info }: { info: PendingReview }) {
       Проверить по отчёту смены не получилось: Pospoint не ответил или смену уже закрыли. Найдите{' '}
       {sale ? 'чек' : 'возврат'} в Pospoint по сумме и времени.
     </p>
+  )
+}
+
+/** Отчёт смены ответ не подтверждает: что именно кассир должен увидеть сам. */
+function ConfirmText({ info, decision }: { info: PendingReview; decision: 'done' | 'absent' }) {
+  const sum = `${tiyinToSumDisplay(info.cash + info.card)} сум`
+  const time = new Date(info.at).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })
+  const what = info.kind === 'sale' ? 'чек' : 'возврат'
+  return (
+    <div className="flex items-start gap-3 rounded-md border border-warning/30 bg-warning-soft p-3">
+      <AlertTriangle size={18} className="mt-0.5 shrink-0 text-warning" />
+      <p>
+        {decision === 'done'
+          ? `Отчёт смены это не подтвердил. Вы видите в Pospoint оформленный ${what} на ${sum}, после ${time}?`
+          : `Отчёт смены это не подтвердил. Вы просмотрели в Pospoint все чеки после ${time}, ${what}а на ${sum} там нет, и предчек удалён? Если ошибётесь, в налоговую уйдут два.`}
+      </p>
+    </div>
   )
 }
 

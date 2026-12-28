@@ -334,6 +334,12 @@ function PortListening([int]$p) {
 try {
   Add-Type -AssemblyName UIAutomationClient
   Add-Type -AssemblyName UIAutomationTypes
+  # PowerShell does not load the client-side providers by itself: classic
+  # controls then look like a bare Pane without toggle/invoke patterns.
+  try {
+    $prov = [System.Reflection.Assembly]::LoadWithPartialName('UIAutomationClientsideProviders')
+    [System.Windows.Automation.ClientSettings]::RegisterClientSideProviderAssembly($prov.GetName())
+  } catch { }
   $AE = [System.Windows.Automation.AutomationElement]
   $Scope = [System.Windows.Automation.TreeScope]
   $AnyCond = [System.Windows.Automation.Condition]::TrueCondition

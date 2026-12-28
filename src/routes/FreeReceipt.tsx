@@ -101,7 +101,9 @@ export default function FreeReceipt() {
     })()
   }, [])
 
-  // Прошлый чек разобрали в окне «Оформлен ли чек?» — снимаем запрет и ошибку.
+  // Прошлый чек разобрали — в окне «Оформлен ли чек?» или фоном. Отсюда не
+  // видно, сохранён он или снят, поэтому номер НЕ меняем: под тем же номером
+  // второй чек не пробьётся, а под новым — пробился бы.
   useEffect(
     () =>
       subscribePospointUi(() => {
@@ -111,9 +113,8 @@ export default function FreeReceipt() {
         void getPendingAttempt(key)
           .then((p) => {
             if (p || fiscalizeLock.current) return
-            unresolvedUid.current = null
             setLeftover((l) => (l?.key === key ? null : l))
-            setError(null)
+            setError('Прошлый чек проверен. Посмотрите в «Чеках»: если он там есть, заново эту покупку не пробивайте.')
           })
           .catch(() => {})
       }),
