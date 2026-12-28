@@ -136,6 +136,17 @@ function ResolveDialog({ payCheckNumber }: { payCheckNumber: string }) {
   const [error, setError] = useState<string | null>(null)
   /** Отчёт смены ответ не подтверждает — кассир должен повторить его явно. */
   const [confirming, setConfirming] = useState<'done' | 'absent' | null>(null)
+  /**
+   * «Да» встаёт на место прежней кнопки — двойной щелчок ответил бы и на
+   * переспрос. Поэтому нажимается она только через секунду.
+   */
+  const [armed, setArmed] = useState(false)
+  useEffect(() => {
+    setArmed(false)
+    if (!confirming) return
+    const t = setTimeout(() => setArmed(true), 1000)
+    return () => clearTimeout(t)
+  }, [confirming])
 
   const load = useCallback(async () => {
     setBusy('load')
@@ -207,7 +218,13 @@ function ResolveDialog({ payCheckNumber }: { payCheckNumber: string }) {
             <Button variant="ghost" disabled={!!busy} onClick={() => setConfirming(null)}>
               Назад
             </Button>
-            <Button variant="primary" loading={!!busy} onClick={() => void decide(confirming, true)}>
+            <Button
+              key="sure"
+              variant="primary"
+              loading={!!busy}
+              disabled={!armed || !!busy}
+              onClick={() => void decide(confirming, true)}
+            >
               {confirming === 'done' ? `Да, ${what} там есть` : `Да, ${sale ? 'чека' : 'возврата'} там нет`}
             </Button>
           </>
