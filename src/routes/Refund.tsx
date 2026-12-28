@@ -38,6 +38,7 @@ import {
   ShiftNotOpenError,
 } from '@/lib/epos'
 import { extractPositions } from '@/lib/matcher'
+import { displayFiscalSign } from '@/lib/epos/pospoint-autoinput'
 import { parseRequestJsonReceipt } from '@/lib/epos/request-json'
 import type { MsSaleDocument } from '@/lib/moysklad'
 import {
@@ -320,7 +321,7 @@ export default function Refund() {
       if (freshFull) {
         setExisting(freshFull)
         toast.error(
-          `Этот чек уже был возвращён ранее (FiscalSign ${freshFull.fiscal_sign}). ` +
+          `Этот чек уже был возвращён ранее (FiscalSign ${displayFiscalSign(freshFull.fiscal_sign)}). ` +
             `Повторный refund запрещён.`,
           { duration: 6000 },
         )
@@ -357,7 +358,13 @@ export default function Refund() {
         reason: reason.trim() || undefined,
         selectedItems,
       })
-      toast.success(`Возврат ${res.fiscal.FiscalSign} проведён`, { duration: 5000 })
+      toast.success(
+        res.printedByPospoint
+          ? 'Возврат оформлен в Pospoint и сохранён'
+          : `Возврат ${res.fiscal.FiscalSign} проведён`,
+        { duration: 5000 },
+      )
+      if (res.warning) toast.error(res.warning, { duration: 20000 })
       nav('/history')
     } catch (e) {
       if (e instanceof RefundAlreadyExistsError) {
@@ -422,8 +429,8 @@ export default function Refund() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title={`Возврат по чеку №${fiscalReceipt.receipt_seq}`}
-        subtitle={`Оригинал · ${formatDateTime(parseFiscalDateTime(fiscalReceipt.fiscal_datetime) || fiscalReceipt.fiscalized_at)} · FiscalSign ${fiscalReceipt.fiscal_sign}`}
+        title={`Возврат по чеку №${fiscalReceipt.receipt_seq || '—'}`}
+        subtitle={`Оригинал · ${formatDateTime(parseFiscalDateTime(fiscalReceipt.fiscal_datetime) || fiscalReceipt.fiscalized_at)} · FiscalSign ${displayFiscalSign(fiscalReceipt.fiscal_sign)}`}
         action={
           <div className="flex gap-2">
             <Button
@@ -459,7 +466,7 @@ export default function Refund() {
             <div className="text-body text-ink">
               <strong className="text-warning">Этот чек уже был возвращён.</strong>{' '}
               {formatDateTime(existing.refunded_at)}. FiscalSign возврата:{' '}
-              <span className="font-mono">{existing.fiscal_sign}</span>.
+              <span className="font-mono">{displayFiscalSign(existing.fiscal_sign)}</span>.
               Повторный возврат невозможен (один продажный чек — один refund).
             </div>
           </Card.Body>

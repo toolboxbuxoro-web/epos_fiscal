@@ -42,6 +42,7 @@ import {
 } from '@/lib/epos'
 import { syncFromServer } from '@/lib/inventory'
 import { PospointOutcomeUnknownError } from '@/lib/epos/pospoint'
+import { displayFiscalSign } from '@/lib/epos/pospoint-autoinput'
 import {
   MoyskladClient,
   enrichWithVariants,
@@ -602,13 +603,18 @@ export default function Receipt() {
         // Касса успела пробить прошлую попытку этого документа — сохранена
         // она (её подбор и оплата), новый чек не отправлялся.
         toast.success(
-          `Касса успела пробить прошлую попытку этого документа — сохранена она (признак ${result.fiscal.FiscalSign}). ` +
+          `Касса успела пробить прошлую попытку этого документа — сохранена она (признак ${displayFiscalSign(result.fiscal.FiscalSign)}). ` +
             'Новый чек не отправлялся.',
           { duration: 10000 },
         )
       } else {
-        toast.success(`Чек фискализирован: ${result.fiscal.FiscalSign}`)
+        toast.success(
+          result.printedByPospoint
+            ? 'Чек оформлен в Pospoint и сохранён'
+            : `Чек фискализирован: ${result.fiscal.FiscalSign}`,
+        )
       }
+      if (result.warning) toast.error(result.warning, { duration: 20000 })
       nav('/history')
     } catch (e) {
       // Multi-shop конфликт: другой магазин успел забрать товар.
@@ -744,6 +750,8 @@ export default function Receipt() {
       // Повтор сначала спросит Pospoint и второй чек не пробьёт.
       if (e instanceof PospointOutcomeUnknownError) {
         setError(e.message)
+        // Ответит кассир — окно «Оформлен ли чек?» уже открыто.
+        if (e.manualFor) return
         toast.error('Неизвестно, пробит ли чек. Нажмите «Фискализировать» ещё раз — программа сначала проверит.', {
           duration: 10000,
         })
@@ -968,9 +976,9 @@ export default function Receipt() {
               <div className="mt-1 text-caption text-ink">
                 FiscalSign{' '}
                 <span className="font-mono">
-                  {alreadyFiscalized.fiscal_sign}
+                  {displayFiscalSign(alreadyFiscalized.fiscal_sign)}
                 </span>{' '}
-                · чек № {alreadyFiscalized.receipt_seq} ·{' '}
+                · чек № {alreadyFiscalized.receipt_seq || '—'} ·{' '}
                 {formatDateTime(alreadyFiscalized.fiscalized_at)}. Повторная
                 фискализация запрещена (был бы двойной чек в ОФД). Если нужно
                 вернуть товар — оформите возврат.

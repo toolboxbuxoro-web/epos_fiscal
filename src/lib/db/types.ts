@@ -288,6 +288,12 @@ export const SettingKey = {
    * «закрыта» от «открыта, но не принимает чеки».
    */
   PospointProcess: 'fiscal.pospoint_process',
+  /**
+   * По какой схеме Pospoint принимал чеки в последний раз: 'old' — пробивает
+   * сам, 'auto' — «Автоввод», чек оформляет кассир в окне Pospoint. Касса
+   * узнаёт её перед каждым чеком; здесь — на случай, когда узнать не вышло.
+   */
+  PospointScheme: 'fiscal.pospoint_scheme',
 } as const
 
 export type SettingKey = (typeof SettingKey)[keyof typeof SettingKey]

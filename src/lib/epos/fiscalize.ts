@@ -126,10 +126,13 @@ import {
 import { kickFdsSync, sendPendingToOfd, type PendingSendResult } from './fds-sync'
 import {
   clearPendingAttempt,
+  detectPospointScheme,
   fiscalizePospoint,
   getPendingAttempt,
+  getPospointClient,
   inputFingerprint,
   isPospointShiftClosed,
+  isPrintedByPospoint,
   mapPospointAnswer,
   PospointOutcomeUnknownError,
   resolvePendingAttempt,
@@ -138,6 +141,8 @@ import {
   storedItemsOf,
   type StoredReceiptItem,
 } from './pospoint'
+import { displayFiscalSign, isPospointSign, pospointSignOf } from './pospoint-autoinput'
+import type { PospointScheme } from './pospoint-client'
 import type { FiscalReceiptInfo } from './types'
 
 export interface FiscalizeOptions {
@@ -201,6 +206,10 @@ export interface FiscalizeResult {
    * а не текущий подбор — экран должен сказать об этом кассиру.
    */
   recoveredPrior?: boolean
+  /** Чек оформлен и напечатан в Pospoint (схема «Автоввод»): нашей ленты нет. */
+  printedByPospoint?: boolean
+  /** Сказать кассиру: в Pospoint чек оформлен не так, как отправляла касса. */
+  warning?: string
 }
 
 /**
@@ -419,6 +428,16 @@ async function fiscalizeImpl(
     }
   }
 
+  // Схему Pospoint узнаём до резерва: в «Автовводе» чек ждёт кассира до
+  // получаса, и резерв должен это пережить. Там же нет и защиты от второго чека
+  // под тем же номером — проверяем сами: у чека без признака ключ — его номер.
+  let pospointScheme: PospointScheme | undefined
+  if (pospointPayCheck && !recovered) {
+    pospointScheme = await detectPospointScheme(await getPospointClient())
+    const own = await withDbRetry(() => getFiscalReceiptBySign(pospointSignOf(pospointPayCheck)))
+    if (own) throw new AlreadyFiscalizedError(own.fiscal_sign, own.receipt_seq)
+  }
+
   // ── Жёсткий guard: ИКПУ обязателен на ВСЁМ пути ──
   // Без MXIK ОФД не начисляет покупателю кешбэк и ГНК штрафует магазин
   // на 1% от суммы (постановление ВМ-255 от 12.05.2022 п.20 ч.5).
@@ -456,7 +475,7 @@ async function fiscalizeImpl(
   //
   // Pospoint при сбое разбирается долго (поиск чека, X-отчёт, отправка в
   // ОФД) — резерв держим 20 минут, а не 5, чтобы confirm не упёрся в
-  // истёкший резерв.
+  // истёкший резерв. В схеме «Автоввод» чек оформляет кассир — 45 минут.
   //
   // Уже пробитый чек сохраняем при любом исходе резерва: он в ОФД, а
   // остатки админ поправит по 🚨 в логах.
@@ -468,7 +487,7 @@ async function fiscalizeImpl(
       reserveResult = await tryRemoteReserve(
         effectiveLines,
         build.receipt.id ?? msReceiptId.toString(),
-        fiscalBackend === 'pospoint' ? 1200 : undefined,
+        fiscalBackend === 'pospoint' ? (pospointScheme === 'auto' ? 2700 : 1200) : undefined,
       )
     } catch (e) {
       if (!recovered) throw e
@@ -513,12 +532,15 @@ async function fiscalizeImpl(
   let printStored: StoredReceiptItem[] | null = null
   // Pospoint вернул уже пробитый раньше чек (14824 или поиск после сбоя).
   let sentRecovered = false
+  let warning: string | undefined
   try {
     let result: {
       fiscal: FiscalReceiptInfo
       requestJson: string
       stored?: StoredReceiptItem[]
       recovered?: boolean
+      paid?: { cash: number; card: number }
+      warning?: string
     }
     if (recovered) {
       result = recovered
@@ -559,6 +581,7 @@ async function fiscalizeImpl(
         payCheckNumber: pospointPayCheck,
         inputFp: pospointFp,
         snapshot,
+        scheme: pospointScheme,
       })
     } else {
       result = await fiscalizeJsonRpc(
@@ -573,6 +596,12 @@ async function fiscalizeImpl(
     requestJson = result.requestJson
     printStored = result.stored ?? null
     sentRecovered = !recovered && !!result.recovered
+    // Кассир поменял оплату в Pospoint — дальше считаем, как оплачено на деле.
+    if (result.paid) {
+      receivedCash = result.paid.cash
+      receivedCard = result.paid.card
+    }
+    warning = result.warning
   } catch (eposErr) {
     // Расширенный лог: всё что нужно понять «почему чек не пробился».
     // Сохраняется в БД, видно в Логах, можно прислать саппорту E-POS.
@@ -705,7 +734,9 @@ async function fiscalizeImpl(
   // 7. Авто-печать на термопринтер, если включено в Settings.
   // Печать НЕ должна валить фискализацию — чек уже в ОФД, лента это
   // просто удобство для покупателя. Любая ошибка идёт в логи.
-  if (!opts.silent) {
+  // Чек «Автоввода» печатает Pospoint — у нас для него нет ни признака, ни QR.
+  const printedByPospoint = isPrintedByPospoint(requestJson) || isPospointSign(fiscal.FiscalSign)
+  if (!opts.silent && !printedByPospoint) {
     await maybePrintReceipt(
       build,
       fiscal,
@@ -718,7 +749,14 @@ async function fiscalizeImpl(
     )
   }
 
-  return { fiscal, fiscalReceiptDbId, matchDbId, ...(recovered ? { recoveredPrior: true } : {}) }
+  return {
+    fiscal,
+    fiscalReceiptDbId,
+    matchDbId,
+    ...(recovered ? { recoveredPrior: true } : {}),
+    ...(printedByPospoint ? { printedByPospoint: true } : {}),
+    ...(warning ? { warning } : {}),
+  }
 }
 
 /** Запись в SQLite с повтором: 3 попытки, пауза 0.5 и 1 с. */
@@ -888,7 +926,7 @@ export class AlreadyFiscalizedError extends Error {
     public readonly receiptSeq: string,
   ) {
     super(
-      `Чек уже фискализирован (FiscalSign ${fiscalSign}, чек № ${receiptSeq}). ` +
+      `Чек уже фискализирован (FiscalSign ${displayFiscalSign(fiscalSign)}, чек № ${receiptSeq || '—'}). ` +
         `Повторная фискализация запрещена.`,
     )
     this.name = 'AlreadyFiscalizedError'

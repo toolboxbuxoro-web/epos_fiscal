@@ -11,6 +11,12 @@
 //   - касса выполняет запросы строго по одному — здесь очередь;
 //   - ответ на чек ждать не меньше 60 с, сервер запрос не обрывает;
 //   - защита от двойного чека — payCheckNumber + getReceiptByPayCheckNumber.
+//
+// Схема «Автоввод» (Mobilkassa, с декабря 2026): те же registerSaleFull и
+// registerRefundFull открывают в Pospoint предчек, чек оформляет кассир, и ответ
+// приходит только после этого — без фискального признака, номера ФМ и ссылки. А
+// getReceipt и getReceiptByPayCheckNumber отвечают -32601 «Method not found». По
+// второму и узнаём схему до отправки чека (detectScheme).
 
 import { fetch } from '@tauri-apps/plugin-http'
 
@@ -25,7 +31,14 @@ export const POSPOINT_TEST_KEY = '41192fcccd93a9097843057e60e1da1904798f9f'
 
 /** Ответ на чек ждём дольше минимума из документации (60 с): маркировка, медленный ФМ. */
 export const POSPOINT_RECEIPT_TIMEOUT_MS = 90_000
+/**
+ * Схема «Автоввод»: ответ приходит, когда кассир оформит чек в Pospoint. Полчаса
+ * — с запасом на очередь у кассы; раньше ожидание прекращает сам кассир.
+ */
+export const POSPOINT_CASHIER_TIMEOUT_MS = 30 * 60_000
 const SHORT_TIMEOUT_MS = 20_000
+/** Проверка схемы идёт перед каждым чеком — долго не ждём. */
+const SCHEME_TIMEOUT_MS = 10_000
 /**
  * Поиск чека встаёт в очередь кассы за зависшим чеком — ждём не меньше, чем
  * требует документация для ответа на чек.
@@ -92,6 +105,8 @@ export class PospointBadResponseError extends Error {
   constructor(
     readonly method: string,
     readonly detail: string,
+    /** Номер чека есть, а признака нет — так отвечает схема «Автоввод». */
+    readonly unsigned?: PospointReceiptAnswer,
   ) {
     super(`Pospoint ${method}: непонятный ответ (${detail})`)
     this.name = 'PospointBadResponseError'
@@ -145,7 +160,7 @@ export interface PospointSaleParams {
   payCheckNumber: string
   /** 1 — корпоративная, 2 — личная. */
   cardType?: 1 | 2
-  /** false — печатаем сами (наш шаблон чека). */
+  /** false — печатаем сами (наш шаблон чека); true — печатает Pospoint («Автоввод»). */
   print?: boolean
 }
 
@@ -180,6 +195,20 @@ export interface PospointReceiptAnswer {
   url?: string
   fiscalSign?: string
   shiftNumber?: number
+  /** «Автоввод»: номер последнего чека ФМ из X-отчёта — найти чек на soliq.uz. */
+  fmReceiptSeq?: number
+}
+
+/**
+ * Как Pospoint принимает чеки: 'old' — пробивает сам и отвечает признаком;
+ * 'auto' — «Автоввод», чек оформляет кассир в окне Pospoint.
+ */
+export type PospointScheme = 'old' | 'auto'
+
+/** Ожидание кассира в схеме «Автоввод». */
+export interface PospointWaitOptions {
+  /** Запрос уходит в Pospoint прямо сейчас; сигнал прекращает ожидание. */
+  onSend: () => AbortSignal
 }
 
 /** getXReport: суммы в ТИЙИНАХ (целые). */
@@ -372,12 +401,40 @@ export class PospointClient {
     }
   }
 
-  async registerSaleFull(params: PospointSaleParams): Promise<PospointReceiptAnswer> {
-    return validReceipt('registerSaleFull', await this.call('registerSaleFull', params, POSPOINT_RECEIPT_TIMEOUT_MS))
+  /**
+   * Пробить продажу. С `wait` — схема «Автоввод»: ждём, пока кассир оформит чек
+   * в Pospoint, и принимаем ответ без фискального признака.
+   */
+  async registerSaleFull(params: PospointSaleParams, wait?: PospointWaitOptions): Promise<PospointReceiptAnswer> {
+    return this.register('registerSaleFull', params, wait)
   }
 
-  async registerRefundFull(params: PospointRefundParams): Promise<PospointReceiptAnswer> {
-    return validReceipt('registerRefundFull', await this.call('registerRefundFull', params, POSPOINT_RECEIPT_TIMEOUT_MS))
+  async registerRefundFull(params: PospointRefundParams, wait?: PospointWaitOptions): Promise<PospointReceiptAnswer> {
+    return this.register('registerRefundFull', params, wait)
+  }
+
+  private async register(method: string, params: object, wait?: PospointWaitOptions): Promise<PospointReceiptAnswer> {
+    if (!wait) return validReceipt(method, await this.call(method, params, POSPOINT_RECEIPT_TIMEOUT_MS))
+    try {
+      return validReceipt(method, await this.call(method, params, POSPOINT_CASHIER_TIMEOUT_MS, wait.onSend))
+    } catch (e) {
+      if (e instanceof PospointBadResponseError && e.unsigned) return e.unsigned
+      throw e
+    }
+  }
+
+  /**
+   * По какой схеме работает Pospoint. Спрашиваем поиском заведомо чужого номера:
+   * ответ из базы Pospoint, ФМ не трогает, чек не создаёт. null — не узнали.
+   */
+  async detectScheme(): Promise<PospointScheme | null> {
+    try {
+      await this.call('getReceiptByPayCheckNumber', { payCheckNumber: POSPOINT_SCHEME_PROBE }, SCHEME_TIMEOUT_MS)
+      return 'old'
+    } catch (e) {
+      // Другая ошибка (ключ, сбой кассы, нет ответа) о схеме ничего не говорит.
+      return isPospointMethodGone(e) ? 'auto' : null
+    }
   }
 
   /**
@@ -428,11 +485,11 @@ export class PospointClient {
   }
 
   /** Один запрос к кассе, в очереди за предыдущими. */
-  private call<T>(method: string, params: object, timeoutMs: number): Promise<T> {
-    return schedule(this.baseUrl, !!this.opts.background, () => this.send<T>(method, params, timeoutMs))
+  private call<T>(method: string, params: object, timeoutMs: number, onSend?: () => AbortSignal): Promise<T> {
+    return schedule(this.baseUrl, !!this.opts.background, () => this.send<T>(method, params, timeoutMs, onSend))
   }
 
-  private async send<T>(method: string, params: object, timeoutMs: number): Promise<T> {
+  private async send<T>(method: string, params: object, timeoutMs: number, onSend?: () => AbortSignal): Promise<T> {
     const f = this.opts.fetchImpl ?? fetch
     // «Программа выключена» узнаём ДО отправки. По тексту ошибки этого не
     // понять: reqwest на отказ в соединении отвечает тем же «error sending
@@ -450,6 +507,11 @@ export class PospointClient {
     }
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+    let stopped = false
+    onSend?.().addEventListener('abort', () => {
+      stopped = true
+      ctrl.abort()
+    })
     let text: string
     try {
       const res = await f(`${this.baseUrl}/pospoint`, {
@@ -460,6 +522,7 @@ export class PospointClient {
       })
       text = await res.text()
     } catch (e) {
+      if (stopped) throw new PospointNoAnswerError(method, timeoutMs, 'кассир перестал ждать')
       if (ctrl.signal.aborted) throw new PospointNoAnswerError(method, timeoutMs)
       const msg = e instanceof Error ? e.message : String(e)
       if (isNotSent(msg)) throw new PospointUnavailableError(method, msg)
@@ -491,8 +554,13 @@ export class PospointClient {
 /** Ответ на чек годится к сохранению: есть номер и фискальный признак. */
 function validReceipt(method: string, r: unknown): PospointReceiptAnswer {
   const x = r as Partial<PospointReceiptAnswer> | null
-  if (!x || typeof x.id !== 'number' || !Number.isFinite(x.id) || !x.fiscalSign) {
-    throw new PospointBadResponseError(method, `чек без номера или признака: ${JSON.stringify(r)?.slice(0, 160)}`)
+  const hasId = !!x && typeof x.id === 'number' && Number.isFinite(x.id)
+  if (!hasId || !x.fiscalSign) {
+    throw new PospointBadResponseError(
+      method,
+      `чек без номера или признака: ${JSON.stringify(r)?.slice(0, 160)}`,
+      hasId ? (x as PospointReceiptAnswer) : undefined,
+    )
   }
   return x as PospointReceiptAnswer
 }
@@ -519,6 +587,14 @@ function normalizeErrors(raw: unknown): PospointErrorItem[] {
 }
 
 // ── Что значит ошибка ─────────────────────────────────────────────────────
+
+/** Номер, которым спрашиваем схему: такого документа у нас не бывает. */
+export const POSPOINT_SCHEME_PROBE = 'scheme-check'
+
+/** «Method not found»: в схеме «Автоввод» этого метода больше нет. */
+export function isPospointMethodGone(e: unknown): boolean {
+  return e instanceof PospointError && e.has(-32601)
+}
 
 /** Коды, при которых чек МОГ пробиться: решать только после getReceiptByPayCheckNumber. */
 const UNKNOWN_OUTCOME_CODES = [-13, -32603, -32099]

@@ -25,6 +25,7 @@ import {
 } from '@/lib/epos'
 import { getSetting, SettingKey } from '@/lib/db'
 import { getPendingAttempt, listPendingAttempts, PospointOutcomeUnknownError } from '@/lib/epos/pospoint'
+import { displayFiscalSign, openPospointResolve, subscribePospointUi } from '@/lib/epos/pospoint-autoinput'
 import { describeSettleResult, settlePendingAttempt } from '@/lib/epos/pospoint-settle'
 import { formatErrorForUser } from '@/lib/error-message'
 import { tiyinToSumDisplay } from '@/lib/format'
@@ -100,6 +101,25 @@ export default function FreeReceipt() {
     })()
   }, [])
 
+  // Прошлый чек разобрали в окне «Оформлен ли чек?» — снимаем запрет и ошибку.
+  useEffect(
+    () =>
+      subscribePospointUi(() => {
+        if (fiscalizeLock.current) return
+        const key = leftover?.key ?? (unresolvedUid.current && `${FREE_RECEIPT_PREFIX}${unresolvedUid.current}`)
+        if (!key) return
+        void getPendingAttempt(key)
+          .then((p) => {
+            if (p || fiscalizeLock.current) return
+            unresolvedUid.current = null
+            setLeftover((l) => (l?.key === key ? null : l))
+            setError(null)
+          })
+          .catch(() => {})
+      }),
+    [leftover],
+  )
+
   /** Разобрать оставшийся чек: пробит — сохраняем, не пробит — снимаем. */
   async function settleLeftover() {
     if (!leftover || settling) return
@@ -110,6 +130,8 @@ export default function FreeReceipt() {
       if (r.status === 'saved' || r.status === 'cleared' || r.status === 'none') {
         setLeftover(null)
         toast.success(text, { duration: 8000 })
+      } else if (r.status === 'manual') {
+        openPospointResolve(leftover.key)
       } else {
         toast.error(text, { duration: 10000 })
       }
@@ -195,7 +217,7 @@ export default function FreeReceipt() {
         // Касса успела пробить прошлую попытку — сохранена она, новый чек не
         // отправлялся. Сумма могла отличаться от введённой сейчас.
         toast.success(
-          `Касса успела пробить прошлую попытку этого чека — сохранена она (признак ${result.fiscal.FiscalSign}). ` +
+          `Касса успела пробить прошлую попытку этого чека — сохранена она (признак ${displayFiscalSign(result.fiscal.FiscalSign)}). ` +
             'Новый чек не отправлялся; сверьте сумму в «Чеках».',
           { duration: 12000 },
         )
@@ -203,16 +225,24 @@ export default function FreeReceipt() {
         toast.success(
           testMode
             ? 'Тестовый режим: чек напечатан, в ОФД не отправлен'
-            : `Чек пробит: ${result.fiscal.FiscalSign}`,
+            : result.printedByPospoint
+              ? 'Чек оформлен в Pospoint и сохранён'
+              : `Чек пробит: ${result.fiscal.FiscalSign}`,
           { duration: 6000 },
         )
       }
+      if (result.warning) toast.error(result.warning, { duration: 20000 })
       navigate('/history')
     } catch (e) {
       if (e instanceof PospointOutcomeUnknownError) {
         // Номер — тот, под которым ушла попытка; повтор пойдёт под ним же.
         unresolvedUid.current = uid
         setReceiptUid(uid)
+        if (e.manualFor) {
+          // Ответит кассир — окно «Оформлен ли чек?» уже открыто.
+          setError(e.message)
+          return
+        }
         setError(`${e.message} Нажмите «Фискализировать» ещё раз — программа сначала проверит прошлую попытку.`)
         toast.error('Неизвестно, пробит ли чек', { duration: 8000 })
         return

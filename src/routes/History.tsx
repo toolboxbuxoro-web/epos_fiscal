@@ -20,6 +20,7 @@ import {
   printFiscalReceipt,
   type ReceiptData,
 } from '@/lib/printer'
+import { displayFiscalSign, isPospointSign } from '@/lib/epos/pospoint-autoinput'
 import { parseRequestJsonReceipt } from '@/lib/epos/request-json'
 import { isFreeReceipt } from '@/lib/free-receipt'
 import { Button } from '@/components/ui/Button'
@@ -449,8 +450,8 @@ export default function History() {
                     )}
                   </Td>
                   <Td className="font-mono text-xs">{r.terminal_id}</Td>
-                  <Td className="font-mono text-xs">{r.receipt_seq}</Td>
-                  <Td className="font-mono text-xs">{r.fiscal_sign}</Td>
+                  <Td className="font-mono text-xs">{r.receipt_seq || '—'}</Td>
+                  <Td className="font-mono text-xs">{displayFiscalSign(r.fiscal_sign)}</Td>
                   <Td className="text-right font-mono">
                     {pay ? (
                       <span>{tiyinToSumDisplay(pay.total)} сум</span>
@@ -481,25 +482,34 @@ export default function History() {
                     )}
                   </Td>
                   <Td>
-                    <a
-                      href={r.qr_code_url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-xs text-ink-muted underline-offset-2 hover:underline"
-                    >
-                      открыть
-                    </a>
+                    {r.qr_code_url ? (
+                      <a
+                        href={r.qr_code_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-xs text-ink-muted underline-offset-2 hover:underline"
+                      >
+                        открыть
+                      </a>
+                    ) : (
+                      <span className="text-ink-subtle">—</span>
+                    )}
                   </Td>
                   <Td>
                     <div className="flex items-center gap-2">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => void reprintQr(r)}
-                        disabled={!!printing[r.id]}
-                      >
-                        {printing[r.id] ? '…' : 'Печать QR'}
-                      </Button>
+                      {isPospointSign(r.fiscal_sign) ? (
+                        // Признака и QR у нас нет — копию печатает Pospoint.
+                        <span className="text-xs text-ink-subtle">копия — в Pospoint</span>
+                      ) : (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => void reprintQr(r)}
+                          disabled={!!printing[r.id]}
+                        >
+                          {printing[r.id] ? '…' : 'Печать QR'}
+                        </Button>
+                      )}
                       {printMsg[r.id] && (
                         <span
                           className={

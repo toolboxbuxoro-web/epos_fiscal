@@ -34,6 +34,7 @@ import {
   PospointClient,
   PospointError,
 } from '@/lib/epos/pospoint-client'
+import { openPospointResolve, subscribePospointUi } from '@/lib/epos/pospoint-autoinput'
 import { describeSettleResult, settlePendingAttempt } from '@/lib/epos/pospoint-settle'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
@@ -68,9 +69,11 @@ export function PospointSettings({ url, apiKey, onUrl, onKey }: Props) {
 
   useEffect(() => {
     void reloadPending()
+    const off = subscribePospointUi(() => void reloadPending())
     void getSetting(SettingKey.PospointAutoHeal)
       .then((v) => setAutoHeal(v !== 'false'))
       .catch(() => {})
+    return off
   }, [])
 
   async function toggleAutoHeal(on: boolean) {
@@ -99,12 +102,15 @@ export function PospointSettings({ url, apiKey, onUrl, onKey }: Props) {
         setMsg('Pospoint отвечает, но это тестовый ключ из документации — с ним чеки не фискализируются.')
         return
       }
-      // Ключ проверяем поиском чека: ответ из базы Pospoint, без ФМ.
-      await client.getReceiptByPayCheckNumber('key-check')
+      // Ключ проверяем поиском чека: ответ из базы Pospoint, без ФМ. В новой
+      // схеме поиска нет — неверный ключ покажет проверка ФМ или сам чек.
+      const auto = (await client.detectScheme()) === 'auto'
+      if (!auto) await client.getReceiptByPayCheckNumber('key-check')
+      const scheme = auto ? 'Новая схема: чек оформляет кассир в окне Pospoint. ' : ''
       const switched = (await getSetting(SettingKey.FiscalBackend)) === 'pospoint'
       if (!switched) {
         setMsg(
-          '✓ Pospoint отвечает и принимает ключ. Фискальный модуль проверится после переключения кассы ' +
+          `✓ Pospoint отвечает${auto ? '' : ' и принимает ключ'}. ${scheme}Фискальный модуль проверится после переключения кассы ` +
             '(сейчас им пользуется старая программа).',
         )
         return
@@ -114,7 +120,7 @@ export function PospointSettings({ url, apiKey, onUrl, onKey }: Props) {
       await markPospointFmHandedOver()
       setMsg(
         fm.isConnected
-          ? `✓ Pospoint отвечает, ключ принят, фискальный модуль ${fm.terminalId ?? ''} подключён` +
+          ? `✓ ${scheme}Pospoint отвечает, ключ принят, фискальный модуль ${fm.terminalId ?? ''} подключён` +
               (fm.appletVersion ? ` (апплет ${fm.appletVersion})` : '') +
               (fm.unsentReceiptCount ? `, не отправлено в ОФД: ${fm.unsentReceiptCount}` : '')
           : 'Pospoint отвечает, но фискальный модуль не подключён — проверьте USB-ридер ФМ.',
@@ -131,6 +137,12 @@ export function PospointSettings({ url, apiKey, onUrl, onKey }: Props) {
     setMsg('Отправляю пробный чек на тестовом ключе…')
     try {
       const client = new PospointClient({ baseUrl: url, key: POSPOINT_TEST_KEY })
+      // В новой схеме чек открылся бы в Pospoint предчеком — кассир мог бы его оплатить.
+      const scheme = await new PospointClient({ baseUrl: url, key: apiKey.trim() || POSPOINT_TEST_KEY }).detectScheme()
+      if ((scheme ?? (await getSetting(SettingKey.PospointScheme))) === 'auto') {
+        setMsg('Pospoint работает по новой схеме: пробный чек открылся бы в нём как настоящий, поэтому здесь он отключён.')
+        return
+      }
       const items = await listEsfItems({ minAvailable: 1000, source: 'remote', limit: 200 })
       const it = items.find((i) => /^\d{17}$/.test(i.class_code ?? ''))
       if (!it) {
@@ -176,7 +188,9 @@ export function PospointSettings({ url, apiKey, onUrl, onKey }: Props) {
     setBusy(true)
     setMsg(`Проверяю ${payCheckNumber}…`)
     try {
-      setMsg(describeSettleResult(await settlePendingAttempt(payCheckNumber)))
+      const r = await settlePendingAttempt(payCheckNumber)
+      setMsg(describeSettleResult(r))
+      if (r.status === 'manual') openPospointResolve(payCheckNumber)
     } catch (e) {
       setMsg(describe(e))
     } finally {
@@ -191,7 +205,11 @@ export function PospointSettings({ url, apiKey, onUrl, onKey }: Props) {
         ? `Документ ${payCheckNumber}: фискальный модуль мог подписать чек без записи в Pospoint.\n\n` +
             'Снимайте, только если сверили в программе Pospoint и в кабинете налоговой, что чека нет. ' +
             'Иначе следующая попытка пробьёт ВТОРОЙ чек.\n\nСнять?'
-        : `Снять попытку ${payCheckNumber}? Следующая попытка этого документа пробьётся без проверки прошлой.`,
+        : p.autoInput
+          ? `Документ ${payCheckNumber} отправлен в Pospoint, и оформлен ли он, Pospoint не говорит.\n\n` +
+            'Снимайте, только если посмотрели в Pospoint и в кабинете налоговой, что чека нет, и удалили предчек. ' +
+            'Иначе следующая попытка пробьёт ВТОРОЙ чек.\n\nСнять?'
+          : `Снять попытку ${payCheckNumber}? Следующая попытка этого документа пробьётся без проверки прошлой.`,
     )
     if (!ok) return
     await clearPendingAttempt(payCheckNumber)

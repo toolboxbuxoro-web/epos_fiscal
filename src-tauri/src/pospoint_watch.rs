@@ -338,10 +338,11 @@ try {
   $Scope = [System.Windows.Automation.TreeScope]
   $AnyCond = [System.Windows.Automation.Condition]::TrueCondition
   # Title must START with Pospoint; windows of browsers, Explorer, messengers
-  # and this till app never count (a browser tab about Pospoint is not Pospoint).
+  # and this till app never count (a browser tab about Pospoint is not Pospoint),
+  # nor does the Pospoint installer: it must not be clicked during an update.
   # Keep in sync with NOT_POSPOINT_RX in src/lib/epos/pospoint-probe.ts.
   $titleRx = '(?i)^\s*(pos\s*point|mobkassa)'
-  $notRx = '(?i)^(chrome|msedge|firefox|opera|browser|iexplore|brave|vivaldi|yandex|telegram|explorer|notepad|winword|excel|toolbox[ _-]?fiscal|epos[ _-]?fiscal)$'
+  $notRx = '(?i)^(chrome|msedge|firefox|opera|browser|iexplore|brave|vivaldi|yandex|telegram|explorer|notepad|winword|excel|toolbox[ _-]?fiscal|epos[ _-]?fiscal|pos\s*point.*(setup|install|updat).*)$'
   $intRx = '(?i)\u0438\u043d\u0442\u0435\u0433\u0440\u0430\u0446|integra'
   $wins = @()
   foreach ($w in $AE::RootElement.FindAll($Scope::Children, $AnyCond)) {
@@ -388,7 +389,9 @@ try {
       if ($d.pattern -ne 'none' -and (IsTarget $e)) { $actionable.Add($e) }
     } catch { }
   }
-  $out.candidates = @($described)
+  # .ToArray(), not @($list): Windows PowerShell 5.1 throws 'Argument types do
+  # not match' when a generic List[object] is wrapped in @().
+  $out.candidates = $described.ToArray()
   # Act only on something that can be switched or pressed; a text label
   # next to an unnamed switch is not a candidate to act on.
   if ($actionable.Count -ne 1) {
@@ -399,7 +402,7 @@ try {
       if ($smp.Count -ge 40) { break }
       try { if ($e.Current.ControlType.ProgrammaticName -match $kinds) { $smp.Add((Describe $e)) } } catch { }
     }
-    $out.sample = @($smp)
+    $out.sample = $smp.ToArray()
   } elseif ($Mode -ne 'find') {
     $el = $actionable[0]
     if (-not $el.Current.IsEnabled) {
@@ -502,6 +505,106 @@ mod tests {
     fn script_checks_port_before_switching_off() {
         assert!(UI_SCRIPT_BODY.contains("($Mode -eq 'off' -or $Mode -eq 'invoke') -and (PortListening $Port)"));
         assert!(UI_SCRIPT_BODY.contains("GetActiveTcpListeners()"));
+    }
+
+    #[test]
+    fn script_never_wraps_generic_lists_in_array_operator() {
+        // Windows PowerShell 5.1 на `@($list)` от List[object] падает с «Типы
+        // аргумента не совпадают»: с 0.13.5 по 0.13.6 самопочинка из-за этого
+        // не работала ни на одной кассе.
+        for name in ["found", "all", "described", "actionable", "smp"] {
+            assert!(
+                UI_SCRIPT_BODY.contains(&format!("${name} = New-Object 'System.Collections.Generic.List[object]'")),
+                "list ${name} renamed: update this test"
+            );
+            assert!(!UI_SCRIPT_BODY.contains(&format!("@(${name})")), "@(${name})");
+        }
+    }
+
+    /// Скрипт в настоящем Windows PowerShell 5.1 (идёт в dev-build на Windows).
+    #[cfg(windows)]
+    mod on_windows {
+        use super::*;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Child, Command};
+        use std::time::Duration;
+
+        const PORT: u16 = 64613;
+
+        fn run(pids: &[u32], mode: &str, target: Option<&UiTarget>) -> serde_json::Value {
+            let out = run_ui_script(&build_ui_script(pids, mode, PORT, target).unwrap()).unwrap();
+            println!("{mode}: {out}");
+            serde_json::from_str(&out).unwrap()
+        }
+
+        struct Window(Child);
+        impl Drop for Window {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        /// Окно «Pospoint» с переключателем «Режим интеграции».
+        fn fake_pospoint() -> Window {
+            let script = "Add-Type -AssemblyName System.Windows.Forms; \
+                $f = New-Object System.Windows.Forms.Form; $f.Text = 'Pospoint'; \
+                $c = New-Object System.Windows.Forms.CheckBox; $c.Name = 'integration'; $c.AutoSize = $true; \
+                $c.Text = [regex]::Unescape('\\u0420\\u0435\\u0436\\u0438\\u043c \\u0438\\u043d\\u0442\\u0435\\u0433\\u0440\\u0430\\u0446\\u0438\\u0438'); \
+                $f.Controls.Add($c); [System.Windows.Forms.Application]::Run($f)";
+            let child = Command::new(win::system_exe("WindowsPowerShell\\v1.0\\powershell.exe"))
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .unwrap();
+            Window(child)
+        }
+
+        // Один тест, а не два: оба смотрят на окна одного рабочего стола.
+        #[test]
+        fn script_finds_and_switches_integration_mode() {
+            // Окна Pospoint нет: скрипт отработал и ничего не нашёл.
+            let r = run(&[], "find", None);
+            assert_eq!(r["ok"], true, "{r}");
+            assert!(r["error"].is_null(), "{r}");
+            assert_eq!(r["candidates"].as_array().unwrap().len(), 0, "{r}");
+
+            let w = fake_pospoint();
+            let pid = [w.0.id()];
+            let mut r = serde_json::Value::Null;
+            for _ in 0..15 {
+                std::thread::sleep(Duration::from_secs(2));
+                r = run(&pid, "find", None);
+                if r["windows"].as_array().map_or(0, |a| a.len()) > 0 {
+                    break;
+                }
+            }
+            assert_eq!(r["ok"], true, "{r}");
+            let c = r["candidates"].as_array().unwrap();
+            assert_eq!(c.len(), 1, "{r}");
+            assert_eq!(c[0]["name"], "Режим интеграции");
+            assert_eq!(c[0]["pattern"], "toggle");
+            assert_eq!(c[0]["state"], "off");
+            let t = UiTarget {
+                name: c[0]["name"].as_str().unwrap().into(),
+                aid: c[0]["aid"].as_str().unwrap().into(),
+                ctype: c[0]["type"].as_str().unwrap().into(),
+            };
+            let on = run(&pid, "on", Some(&t));
+            assert_eq!(on["action"], "toggled-on", "{on}");
+            assert_eq!(on["after"]["state"], "on", "{on}");
+            let off = run(&pid, "off", Some(&t));
+            assert_eq!(off["action"], "toggled-off", "{off}");
+            assert_eq!(off["after"]["state"], "off", "{off}");
+        }
+
+        #[test]
+        fn probe_sees_ports_and_processes() {
+            let p = probe_blocking();
+            assert!(p.supported);
+            assert!(p.netstat.contains("0.0.0.0:0"), "{}", p.netstat);
+            assert!(p.tasklist.contains(".exe"), "{}", p.tasklist);
+        }
     }
 
     #[cfg(not(windows))]

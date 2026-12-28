@@ -35,6 +35,7 @@ import {
   getPendingAttempt,
   inputFingerprint,
   isPospointShiftClosed,
+  isPrintedByPospoint,
   mapPospointAnswer,
   PospointOutcomeUnknownError,
   pospointRefundPayCheck,
@@ -43,6 +44,7 @@ import {
   runPospointForeground,
   sendRefundPospoint,
 } from './pospoint'
+import { isPospointSign } from './pospoint-autoinput'
 import {
   getDb,
   getMsReceipt,
@@ -136,6 +138,10 @@ export interface ProcessRefundOptions {
 export interface ProcessRefundResult {
   fiscal: FiscalReceiptInfo
   refundDbId: number
+  /** Возврат оформлен и напечатан в Pospoint (схема «Автоввод»): нашей ленты нет. */
+  printedByPospoint?: boolean
+  /** Сказать кассиру: в Pospoint возврат оформлен не так, как отправляла касса. */
+  warning?: string
 }
 
 /**
@@ -292,6 +298,7 @@ async function processRefundImpl(opts: ProcessRefundOptions): Promise<ProcessRef
   // 5. Отправляем возврат в ФМ — EPOS JSON-RPC, FiscalDriveService или Pospoint.
   let fiscal: FiscalReceiptInfo
   let requestJson: string
+  let warning: string | undefined
 
   // Обе ветки (FiscalDrive и EPOS) обёрнуты ОДНИМ try — проверка «смена
   // закрыта» стоит НИЖЕ, над обеими, а не дублируется в каждой отдельно
@@ -351,6 +358,12 @@ async function processRefundImpl(opts: ProcessRefundOptions): Promise<ProcessRef
       })
       fiscal = r.fiscal
       requestJson = r.requestJson
+      if (r.paid) {
+        // Кассир поменял способ возврата в Pospoint — сохраняем, как вернули.
+        refundCash = r.paid.cash
+        refundCard = r.paid.card
+      }
+      warning = r.warning
       // Под этим номером возврат пробит раньше и уже сохранён — второй раз не пишем.
       const dup = r.recovered ? previousRefunds.find((x) => x.fiscal_sign === r.fiscal.FiscalSign) : undefined
       if (dup) {
@@ -573,8 +586,9 @@ async function processRefundImpl(opts: ProcessRefundOptions): Promise<ProcessRef
     await tryUnconsume(original, refundDbId, fiscal.FiscalSign)
   }
 
-  // 8. Печать на термопринтер.
-  if (!opts.silent) {
+  // 8. Печать на термопринтер. Возврат «Автоввода» печатает Pospoint.
+  const printedByPospoint = isPrintedByPospoint(requestJson) || isPospointSign(fiscal.FiscalSign)
+  if (!opts.silent && !printedByPospoint) {
     await maybePrintRefundReceipt(
       original,
       originalReceipt,
@@ -587,7 +601,12 @@ async function processRefundImpl(opts: ProcessRefundOptions): Promise<ProcessRef
     )
   }
 
-  return { fiscal, refundDbId }
+  return {
+    fiscal,
+    refundDbId,
+    ...(printedByPospoint ? { printedByPospoint: true } : {}),
+    ...(warning ? { warning } : {}),
+  }
 }
 
 /**

@@ -295,6 +295,17 @@ describe('самопочинка «Режима интеграции»', () => {
     expect(r.diagnosis.kind).toBe('not-listening')
   })
 
+  it('Pospoint обновляется (идёт установщик) — ничего не нажимаем', async () => {
+    const setup = (name: string): ProcRow => ({ pid: 9001, name, status: 'Running', title: 'Pospoint — установка' })
+    for (const processes of [[setup('PosPointSetup.exe')], [PP, setup('PosPointSetup.tmp')]]) {
+      const w = world({ processes })
+      const r = await heal(w)
+      expect(r.diagnosis.kind).toBe('updating')
+      expect(w.calls).toEqual([])
+      expect(r.attempted).toBe(false)
+    }
+  })
+
   it('не Windows — ничего', async () => {
     const w = world({ supported: false })
     const r = await heal(w)

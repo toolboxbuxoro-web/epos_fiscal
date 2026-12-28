@@ -44,6 +44,12 @@ jobs:
       - name: Install npm deps
         run: npm ci
 
+      # Самопочинка Pospoint — скрипт для Windows PowerShell 5.1: на Mac его не
+      # проверить, а с 0.13.5 по 0.13.6 он падал на каждой кассе.
+      - name: Test Pospoint watcher in real PowerShell
+        working-directory: src-tauri
+        run: cargo test --lib pospoint_watch -- --nocapture --test-threads=1
+
       - name: Build & sign
         run: npm run tauri -- build
         env:

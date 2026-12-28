@@ -119,6 +119,20 @@ describe('кто здесь Pospoint', () => {
     expect(isPospointProcess(row('app.exe', 'Документация: Pospoint'), null)).toBe(false)
     expect(isPospointProcess(row('Toolbox Fiscal.exe', 'Pospoint не отвечает'), null)).toBe(false)
   })
+  it('установщик Pospoint — не Pospoint, даже если его имя запомнилось', () => {
+    for (const name of ['PosPointSetup.exe', 'PosPointSetup.tmp', 'pospoint-installer.exe', 'PosPoint Updater.exe']) {
+      const p = { pid: 1, name, status: 'Running', title: 'Pospoint' }
+      expect(isPospointProcess(p, null), name).toBe(false)
+      expect(isPospointProcess(p, name), name).toBe(false)
+    }
+  })
+  it('список «это не Pospoint» в скрипте Rust — тот же', async () => {
+    const { readFileSync } = await import('node:fs')
+    const names = (src: string, rx: RegExp) => rx.exec(src)![1]
+    const ts = names(readFileSync('src/lib/epos/pospoint-probe.ts', 'utf8'), /NOT_POSPOINT_RX = \/\^\((.*)\)\(\\\.exe\)\?\$\/i/)
+    const ps = names(readFileSync('src-tauri/src/pospoint_watch.rs', 'utf8'), /\$notRx = '\(\?i\)\^\((.*)\)\$'/)
+    expect(ps).toBe(ts)
+  })
   it('запомненное имя (javaw.exe) — Pospoint, даже без «pospoint» в имени', () => {
     expect(isPospointProcess(row('javaw.exe'), 'javaw.exe')).toBe(true)
     expect(isPospointProcess(row('JAVAW.EXE'), 'javaw.exe')).toBe(true)

@@ -170,10 +170,17 @@ export function parseTasklist(out: string): ProcRow[] {
 const POSPOINT_NAME_RX = /pos\s*point|mobkassa/i
 /** Заголовок окна, НАЧИНАЮЩИЙСЯ с Pospoint (не вкладка браузера про Pospoint). */
 const POSPOINT_TITLE_RX = /^\s*(pos\s*point|mobkassa)/i
-/** Чьи окна могут называться «Pospoint …», не будучи им. Тот же список — в скрипте pospoint_watch.rs. */
-const NOT_POSPOINT_RX = /^(chrome|msedge|firefox|opera|browser|iexplore|brave|vivaldi|yandex|telegram|explorer|notepad|winword|excel|toolbox[ _-]?fiscal|epos[ _-]?fiscal)(\.exe)?$/i
+/**
+ * Чьи окна могут называться «Pospoint …», не будучи им: браузеры, мессенджеры,
+ * сама касса и установщик Pospoint (PosPointSetup.exe / .tmp) — в нём ничего не
+ * нажимаем. Тот же список — в скрипте pospoint_watch.rs.
+ */
+const NOT_POSPOINT_RX = /^(chrome|msedge|firefox|opera|browser|iexplore|brave|vivaldi|yandex|telegram|explorer|notepad|winword|excel|toolbox[ _-]?fiscal|epos[ _-]?fiscal|pos\s*point.*(setup|install|updat).*)(\.exe)?$/i
+/** Установщик Pospoint: идёт обновление. */
+const POSPOINT_SETUP_RX = /^pos\s*point.*(setup|install|updat)/i
 
 export function isPospointProcess(p: ProcRow, knownProcess: string | null): boolean {
+  if (POSPOINT_SETUP_RX.test(p.name)) return false
   if (knownProcess && p.name.toLowerCase() === knownProcess.toLowerCase()) return true
   if (NOT_POSPOINT_RX.test(p.name)) return false
   return POSPOINT_NAME_RX.test(p.name) || POSPOINT_TITLE_RX.test(p.title)
@@ -190,6 +197,8 @@ function isLoopbackOrAny(addr: string): boolean {
 // ── Диагноз ───────────────────────────────────────────────────────────────
 
 export type PospointDiagnosisKind =
+  /** Идёт установка новой версии Pospoint: закрыт до её конца. */
+  | 'updating'
   /** Программы Pospoint нет среди запущенных (знаем, как она называется). */
   | 'not-running'
   /** Pospoint запущен, но порт никто не слушает: режим выключен или не поднялся. */
@@ -221,6 +230,11 @@ export interface PospointDiagnosis {
 }
 
 const TEXTS: Record<PospointDiagnosisKind, { title: string; action: string }> = {
+  updating: {
+    title: 'Pospoint обновляется',
+    action:
+      'Дождитесь конца установки, откройте Pospoint, войдите и включите «Режим интеграции» (значок вверху экрана).',
+  },
   'not-running': {
     title: 'Программа Pospoint закрыта',
     action: 'Откройте Pospoint и войдите. После входа включите «Режим интеграции» (значок вверху Pospoint).',
@@ -299,6 +313,7 @@ export function diagnosePospoint(
     return make('other-address')
   }
   if (!procsKnown) return make('unknown')
+  if (snap.processes.some((p) => POSPOINT_SETUP_RX.test(p.name))) return make('updating')
   if (pp.length > 0) {
     // Окно «не отвечает» и порта нет — программа зависла.
     if (pp.every((p) => isHungStatus(p.status))) return make('hung')

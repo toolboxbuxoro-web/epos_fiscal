@@ -107,6 +107,10 @@ export async function diagnoseAndHeal(deps: HealDeps, opts: { allowUi: boolean }
     steps.push(`port ${deps.port}: listening (${diagnosis.kind}) — не трогаем`)
     return done(false)
   }
+  if (diagnosis.kind === 'updating') {
+    steps.push('идёт установка Pospoint — ничего не нажимаем')
+    return done(false)
+  }
   if (!opts.allowUi) return done(false)
   if (snap.uptimeSec != null && snap.uptimeSec < BOOT_GRACE_SEC) {
     steps.push(`компьютер включён ${snap.uptimeSec} с назад — ждём, Pospoint поднимается`)

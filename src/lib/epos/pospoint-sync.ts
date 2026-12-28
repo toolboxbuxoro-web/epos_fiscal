@@ -25,7 +25,9 @@
  *   - попытки с неизвестным исходом (журнал), которые кассир не повторил:
  *     пробита — сохраняем её сами (без печати), не вышло — 🚨; точно не
  *     пробита — снимаем;
- *   - кэш единиц измерения для склада, чтобы на чеке не ждать справочник.
+ *   - кэш единиц измерения для склада, чтобы на чеке не ждать справочник;
+ *   - по какой схеме Pospoint принимает чеки (старая или «Автоввод»): её
+ *     меняет обновление Pospoint, и об этом надо узнать раньше кассира.
  *
  * Все вызовы — фоновые: касса выполняет запросы по одному, и чек кассира
  * идёт вперёд очереди (см. PospointClient, опция background).
@@ -34,6 +36,7 @@
 import { getSetting, listEsfItems, setSetting, SettingKey } from '@/lib/db'
 import { log } from '@/lib/log'
 import {
+  detectPospointScheme,
   ensureUnits,
   flushOfd,
   getPospointClient,
@@ -43,7 +46,7 @@ import {
   setPospointApplet,
   updatePendingAttempt,
 } from './pospoint'
-import { POSPOINT_TEST_KEY, PospointError, type PospointClient } from './pospoint-client'
+import { isPospointMethodGone, POSPOINT_TEST_KEY, PospointError, type PospointClient } from './pospoint-client'
 import { diagnoseAndHeal, isActionable, type HealOutcome } from './pospoint-heal'
 import {
   pospointUi,
@@ -619,6 +622,12 @@ async function reviewPendingAttempts(): Promise<void> {
             : ' — откройте возврат по этому чеку и повторите: сохранится без второго возврата.'),
         { payCheckNumber, error: r.error },
       )
+    } else if (r.status === 'manual') {
+      await log.error(
+        source,
+        `Pospoint: ${what} ${payCheckNumber} отправлен, но оформлен ли он — неизвестно; кассир ещё не ответил в окне «Оформлен ли ${what}?»`,
+        { payCheckNumber, at: new Date(p.at).toISOString() },
+      )
     } else {
       await log.error(
         source,
@@ -646,10 +655,14 @@ export function runPospointFmOnce(): Promise<void> {
     // ФМ не трогаем, пока кассир сам не начал работать через Pospoint: до
     // этого им ещё может владеть старая программа (см. isPospointFmHandedOver).
     // Журнал попыток и кэш единиц ФМ не касаются — они идут как обычно.
+    await detectPospointScheme(client).catch(() => null)
     try {
       if (!(await isPospointFmHandedOver())) {
         // Ключ и кассу проверяем поиском чека: ответ из базы Pospoint, без ФМ.
-        await client.getReceiptByPayCheckNumber('key-check')
+        // В схеме «Автоввод» поиска нет (-32601) — о ключе узнаем на чеке.
+        await client.getReceiptByPayCheckNumber('key-check').catch((e) => {
+          if (!isPospointMethodGone(e)) throw e
+        })
         lastFmState = 'up'
         setState('up')
       } else {
