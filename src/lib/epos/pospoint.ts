@@ -1161,8 +1161,6 @@ async function registerByCashier(input: {
   send: (wait: PospointWaitOptions) => Promise<PospointReceiptAnswer>
 }): Promise<ReturnType<typeof withShiftResult> & { answer: PospointReceiptAnswer }> {
   const { client, op, payCheckNumber, attempt } = input
-  const source = op === 'sale' ? 'fiscalize' : 'refund'
-  const what = op === 'sale' ? 'чек' : 'возврат'
   const totals = attemptTotals(attempt.requestJson)
   let sentAt = Date.now()
   let answer: PospointReceiptAnswer
