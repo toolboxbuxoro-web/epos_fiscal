@@ -336,9 +336,12 @@ try {
   Add-Type -AssemblyName UIAutomationTypes
   # PowerShell does not load the client-side providers by itself: classic
   # controls then look like a bare Pane without toggle/invoke patterns.
+  # Must go through reflection: a direct call from PowerShell 5.1 throws
+  # NullReferenceException inside ProxyManager.LoadDefaultProxies.
   try {
     $prov = [System.Reflection.Assembly]::LoadWithPartialName('UIAutomationClientsideProviders')
-    [System.Windows.Automation.ClientSettings]::RegisterClientSideProviderAssembly($prov.GetName())
+    $reg = [System.Windows.Automation.ClientSettings].GetMethod('RegisterClientSideProviderAssembly')
+    [void]$reg.Invoke($null, [object[]]@($prov.GetName()))
   } catch { }
   $AE = [System.Windows.Automation.AutomationElement]
   $Scope = [System.Windows.Automation.TreeScope]
