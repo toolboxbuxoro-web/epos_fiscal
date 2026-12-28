@@ -17,8 +17,11 @@ import {
   decidePendingByHand,
   describeSettleResult,
   reviewPendingAttempt,
+  settlePendingAttempt,
   type PendingReview,
+  type SettleResult,
 } from '@/lib/epos/pospoint-settle'
+import { POSPOINT_PRE_POLL_MS } from '@/lib/epos/pospoint-client'
 import { tiyinToSumDisplay } from '@/lib/format'
 
 /**
@@ -26,7 +29,9 @@ import { tiyinToSumDisplay } from '@/lib/format'
  *
  *   - Пока чек там — окно поверх программы: что сделать и на какую сумму.
  *     Второй чек в это время не пробить.
- *   - Ответа не дождались — окно «Оформлен ли чек?»: кассир смотрит в Pospoint
+ *   - Не дождались — окно сначала само спрашивает Pospoint: оформлен — сохраняем,
+ *     отклонён — снимаем, ещё открыт — ждём и переспрашиваем.
+ *   - Pospoint сказать не может — «Оформлен ли чек?»: кассир смотрит в Pospoint
  *     и отвечает, касса сверяет его ответ с отчётом смены. Отчёт не
  *     подтверждает — переспрашиваем.
  *   - Не ответил — полоса сверху всех страниц, пока не разберёт.
@@ -73,7 +78,11 @@ function WaitOverlay({ wait }: { wait: PospointWait }) {
       onClose={() => {}}
       hideClose
       closeOnBackdropClick={false}
-      title={sale ? 'Оформите чек в Pospoint' : 'Оформите возврат в Pospoint'}
+      title={
+        wait.postponed
+          ? `${sale ? 'Чек' : 'Возврат'} ждёт в Pospoint, в «Предчеках»`
+          : `Оформите ${sale ? 'чек' : 'возврат'} в Pospoint`
+      }
       footer={
         asking ? (
           <>
@@ -95,8 +104,8 @@ function WaitOverlay({ wait }: { wait: PospointWait }) {
         <div className="space-y-2 text-body text-ink">
           <p>{sale ? 'Чек' : 'Возврат'} в Pospoint от этого не отменится.</p>
           <p>
-            Если оформлять его не будете — удалите предчек в Pospoint. Потом нажмите «Не ждать»: программа спросит,
-            оформлен ли {sale ? 'чек' : 'возврат'}.
+            Если он не нужен — отклоните его в Pospoint, в разделе «Предчеки»: это окно закроется само. Если оформите
+            позже — нажмите «Не ждать».
           </p>
         </div>
       ) : (
@@ -108,7 +117,11 @@ function WaitOverlay({ wait }: { wait: PospointWait }) {
             </div>
           </div>
           <ol className="list-decimal space-y-1 pl-5 text-body text-ink">
-            <li>Откройте окно Pospoint — {sale ? 'чек' : 'возврат'} уже там.</li>
+            <li>
+              {wait.postponed
+                ? `Откройте в Pospoint раздел «Предчеки» и выберите ${sale ? 'этот чек' : 'этот возврат'}.`
+                : `Откройте окно Pospoint — ${sale ? 'чек' : 'возврат'} уже там.`}
+            </li>
             <li>
               Проверьте сумму и оплату{sale ? '' : ', а ещё — что выбран чек этой покупки'}. Товары, цены и количество не
               меняйте.
@@ -133,6 +146,8 @@ function ResolveDialog({ payCheckNumber }: { payCheckNumber: string }) {
   const nav = useNavigate()
   const [info, setInfo] = useState<PendingReview | null>(null)
   const [busy, setBusy] = useState<'load' | 'done' | 'absent' | null>('load')
+  /** Что сказал Pospoint; отвечать кассиру — только когда `manual`. */
+  const [status, setStatus] = useState<SettleResult['status'] | null>(null)
   const [error, setError] = useState<string | null>(null)
   /** Отчёт смены ответ не подтверждает — кассир должен повторить его явно. */
   const [confirming, setConfirming] = useState<'done' | 'absent' | null>(null)
@@ -148,24 +163,51 @@ function ResolveDialog({ payCheckNumber }: { payCheckNumber: string }) {
     return () => clearTimeout(t)
   }, [confirming])
 
+  /** Попытка разобрана — сказать кассиру и закрыть окно. */
+  const finish = useCallback(
+    (r: SettleResult): boolean => {
+      if (r.status !== 'saved' && r.status !== 'cleared' && r.status !== 'none') return false
+      toast.success(
+        r.status === 'cleared' ? 'Прошлая попытка снята — можно пробивать заново.' : describeSettleResult(r),
+        { duration: 8000 },
+      )
+      if (r.status === 'saved' && r.warning) toast.error(r.warning, { duration: 20000 })
+      openPospointResolve(null)
+      if (r.status === 'saved') nav('/history')
+      return true
+    },
+    [nav],
+  )
+
   const load = useCallback(async () => {
     setBusy('load')
     setError(null)
     setConfirming(null)
     try {
-      const r = await reviewPendingAttempt(payCheckNumber)
-      if (r) setInfo(r)
+      const r = await settlePendingAttempt(payCheckNumber)
+      if (finish(r)) return
+      setStatus(r.status)
+      if (r.status !== 'manual' && r.status !== 'waiting') setError(describeSettleResult(r))
+      const review = await reviewPendingAttempt(payCheckNumber, { evidence: r.status === 'manual' })
+      if (review) setInfo(review)
       else openPospointResolve(null) // уже разобрали
     } catch (e) {
       setError(formatErrorForUser(e))
     } finally {
       setBusy(null)
     }
-  }, [payCheckNumber])
+  }, [payCheckNumber, finish])
 
   useEffect(() => {
     void load()
   }, [load])
+
+  // Предчек открыт: кассир оформляет его сейчас — спрашиваем Pospoint сами.
+  useEffect(() => {
+    if ((status !== 'waiting' && status !== 'unknown') || busy) return
+    const t = setTimeout(() => void load(), POSPOINT_PRE_POLL_MS)
+    return () => clearTimeout(t)
+  }, [status, busy, load])
 
   async function decide(decision: 'done' | 'absent', sure = false) {
     if (!sure && info?.verdict !== (decision === 'done' ? 'found' : 'still')) {
@@ -177,16 +219,10 @@ function ResolveDialog({ payCheckNumber }: { payCheckNumber: string }) {
     setError(null)
     try {
       const r = await decidePendingByHand(payCheckNumber, decision, { sure })
-      const text = describeSettleResult(r)
-      if (r.status === 'saved' || r.status === 'cleared' || r.status === 'none') {
-        toast.success(r.status === 'cleared' ? 'Прошлая попытка снята — можно пробивать заново.' : text, {
-          duration: 8000,
-        })
-        if (r.status === 'saved' && r.warning) toast.error(r.warning, { duration: 20000 })
-        openPospointResolve(null)
-        if (r.status === 'saved') nav('/history')
-      } else {
-        setError(text)
+      if (!finish(r)) {
+        setStatus(r.status)
+        setConfirming(null)
+        if (r.status !== 'waiting') setError(describeSettleResult(r))
       }
     } catch (e) {
       // Пока кассир думал, отчёт мог измениться — показываем свежий.
@@ -201,6 +237,7 @@ function ResolveDialog({ payCheckNumber }: { payCheckNumber: string }) {
 
   const sale = info?.kind !== 'refund'
   const what = sale ? 'чек' : 'возврат'
+  const waiting = status === 'waiting'
 
   return (
     <Modal
@@ -210,8 +247,8 @@ function ResolveDialog({ payCheckNumber }: { payCheckNumber: string }) {
       }}
       closeOnBackdropClick={false}
       size="lg"
-      title={`Оформлен ли ${what}?`}
-      description="Посмотрите в Pospoint список чеков за сегодня и ответьте."
+      title={waiting ? `${sale ? 'Чек' : 'Возврат'} ждёт в Pospoint` : `Оформлен ли ${what}?`}
+      description={status === 'manual' ? 'Посмотрите в Pospoint список чеков за сегодня и ответьте.' : undefined}
       footer={
         confirming ? (
           <>
@@ -239,22 +276,26 @@ function ResolveDialog({ payCheckNumber }: { payCheckNumber: string }) {
           >
             Проверить снова
           </Button>
-          <Button
-            variant="secondary"
-            loading={busy === 'absent'}
-            disabled={!!busy || !info || info.verdict === 'found'}
-            onClick={() => void decide('absent')}
-          >
-            {sale ? 'Чека' : 'Возврата'} нет, предчек удалён
-          </Button>
-          <Button
-            variant="primary"
-            loading={busy === 'done'}
-            disabled={!!busy || !info || info.verdict === 'still'}
-            onClick={() => void decide('done')}
-          >
-            {sale ? 'Чек оформлен' : 'Возврат оформлен'}
-          </Button>
+          {status === 'manual' && (
+            <>
+              <Button
+                variant="secondary"
+                loading={busy === 'absent'}
+                disabled={!!busy || !info || info.verdict === 'found'}
+                onClick={() => void decide('absent')}
+              >
+                {sale ? 'Чека' : 'Возврата'} нет, предчек удалён
+              </Button>
+              <Button
+                variant="primary"
+                loading={busy === 'done'}
+                disabled={!!busy || !info || info.verdict === 'still'}
+                onClick={() => void decide('done')}
+              >
+                {sale ? 'Чек оформлен' : 'Возврат оформлен'}
+              </Button>
+            </>
+          )}
         </>
         )
       }
@@ -268,12 +309,21 @@ function ResolveDialog({ payCheckNumber }: { payCheckNumber: string }) {
                 {payLabel(info.cash, info.card)}, отправлен {new Date(info.at).toLocaleString('ru-RU')}
               </span>
             </div>
-            {confirming ? <ConfirmText info={info} decision={confirming} /> : <Evidence info={info} />}
+            {confirming ? (
+              <ConfirmText info={info} decision={confirming} />
+            ) : waiting ? (
+              <p>
+                {sale ? 'Чек' : 'Возврат'} ещё не оформлен. Откройте в Pospoint раздел «Предчеки» и нажмите в нём
+                «Оплатить», а если он не нужен — отклоните. Это окно закроется само.
+              </p>
+            ) : (
+              status === 'manual' && <Evidence info={info} />
+            )}
           </>
         )}
         {error && <div className="text-danger">{error}</div>}
         <div className="text-caption text-ink-muted">
-          Пока не ответите, заново этот {what} не пробивайте: в налоговую уйдут два.
+          {status === 'manual' ? 'Пока не ответите' : 'До этого'}, заново этот {what} не пробивайте: в налоговую уйдут два.
         </div>
       </div>
     </Modal>

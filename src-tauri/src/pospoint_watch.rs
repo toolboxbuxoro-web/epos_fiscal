@@ -350,7 +350,7 @@ try {
   # and this till app never count (a browser tab about Pospoint is not Pospoint),
   # nor does the Pospoint installer: it must not be clicked during an update.
   # Keep in sync with NOT_POSPOINT_RX in src/lib/epos/pospoint-probe.ts.
-  $titleRx = '(?i)^\s*(pos\s*point|mobkassa)'
+  $titleRx = '(?i)^\s*(pos\s*point|mob(ile?)?\s*kassa)'
   $notRx = '(?i)^(chrome|msedge|firefox|opera|browser|iexplore|brave|vivaldi|yandex|telegram|explorer|notepad|winword|excel|toolbox[ _-]?fiscal|epos[ _-]?fiscal|pos\s*point.*(setup|install|updat).*)$'
   $intRx = '(?i)\u0438\u043d\u0442\u0435\u0433\u0440\u0430\u0446|integra'
   $wins = @()

@@ -25,6 +25,8 @@ const H = vi.hoisted(() => ({
   inv: {
     calls: [] as Array<{ op: string; args: any }>,
     stock: new Map<number, { received: number; consumed: number; reserved: number }>(),
+    /** Сколько раз сервер остатков не ответит на резерв. */
+    failReserve: 0,
     resv: new Map<string, { inv_item_id: number; quantity: number; status: string; ms: string }>(),
     seq: 1,
     unconsumed: new Set<string>(),
@@ -67,6 +69,10 @@ vi.mock('@/lib/inventory', () => {
     }),
     reserve: async ({ ms_receipt_id, items, ttl_seconds }: any) => {
       H.inv.calls.push({ op: 'reserve', args: { ms_receipt_id, items, ttl_seconds } })
+      if (H.inv.failReserve > 0) {
+        H.inv.failReserve--
+        throw new Error('error sending request')
+      }
       // Как сервер: есть активный резерв по документу — «повтор» одним id.
       const active = [...H.inv.resv.entries()].find(([, r]) => r.ms === ms_receipt_id && r.status === 'active')
       if (active) return { ok: true, idempotent_replay: true, reservation_id: active[0], expires_at: '' }
@@ -239,12 +245,35 @@ type Cashier =
   | { do: 'fail'; afterMs: number; codes: number[]; message?: string }
   | { do: 'nothing' }
 
+/**
+ * Что делает кассир с предчеком sendPreReceipt: оформляет (может поменять
+ * строки и оплату), отклоняет, откладывает в «Предчеки» или не трогает.
+ */
+type PreCashier =
+  | { do: 'issue'; afterMs: number; items?: (items: any[]) => any[]; payments?: Array<{ type: string; amount: number }> }
+  | { do: 'reject'; afterMs: number }
+  | { do: 'postpone'; afterMs: number }
+  | { do: 'nothing' }
+
+interface PreDoc {
+  method: 'sendPreReceipt' | 'sendRefundPreReceipt'
+  params: any
+  /** Строки, как их видит кассир (у возврата — строки продажи). */
+  items: any[]
+  saleId?: number
+  status: 'WAITING' | 'ISSUED' | 'REJECTED'
+  result?: any
+}
+
 class FakePospoint {
   /**
    * 'old' — пробивает сам; 'redirect' — старые методы открывают предчек, чек
-   * оформляет кассир, признака в ответе нет; 'reject' — старых методов нет.
+   * оформляет кассир, признака в ответе нет; 'pre' — работают только методы
+   * предчеков; 'reject' — нет ни тех, ни других.
    */
-  scheme: 'old' | 'redirect' | 'reject' = 'old'
+  scheme: 'old' | 'redirect' | 'pre' | 'reject' = 'old'
+  preCashier: PreCashier = { do: 'issue', afterMs: 40_000 }
+  pre = new Map<string, PreDoc>()
   cashier: Cashier = { do: 'pay', afterMs: 40_000 }
   /** Предчеки, открытые в окне Pospoint. */
   drafts: any[] = []
@@ -275,6 +304,8 @@ class FakePospoint {
   calls: Array<{ method: string; params: any; t: number; served: boolean }> = []
   notes: string[] = []
   mxik: Record<string, Array<{ code: number; nameRu: string }>> = {}
+  /** ИКПУ с обязательной маркировкой. */
+  marked: string[] = []
   private chain: Promise<void> = Promise.resolve()
 
   inject(method: string, ...f: Fault[]) {
@@ -329,6 +360,13 @@ class FakePospoint {
       return Promise.reject(new Error('error sending request for url (http://127.0.0.1:6461/pospoint)'))
     }
     const signal: AbortSignal | undefined = init?.signal
+    // Предчек других запросов не держит: пока он открыт, статус уже отвечает.
+    if (!fault && this.scheme === 'pre' && /^send(Refund)?PreReceipt$/.test(body.method)) {
+      return new Promise((resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(new Error('Request cancelled')))
+        void this.openPre(body).then((r) => resolve(reply(r)))
+      })
+    }
     return new Promise((resolve, reject) => {
       let settled = false
       const finish = (fn: () => void) => {
@@ -377,6 +415,129 @@ class FakePospoint {
       }
       this.chain = this.chain.then(run, run)
     })
+  }
+
+  /** Проверка предчека, окно кассира и ответ — по документации от 17.11.2026. */
+  private async openPre(body: any): Promise<any> {
+    const p = body.params
+    this.calls.push({ method: body.method, params: p, t: Date.now(), served: true })
+    const err = (code: number) => ({ id: Number(body.id), error: [{ code, message: `E${code}` }] })
+    if (body.key !== this.key) return err(14800)
+    if (!p.payCheckNumber) return err(14804)
+    const c = this.preCashier
+    const old = this.pre.get(p.payCheckNumber)
+    if (old?.status === 'ISSUED') return err(14824)
+    if (old?.status === 'WAITING') return err(14827)
+    const doc: PreDoc = { method: body.method, params: p, items: [], status: 'WAITING' }
+    const bad = body.method === 'sendPreReceipt' ? this.checkPreSale(p, doc) : this.checkPreRefund(p, doc)
+    if (bad) return err(bad)
+    this.pre.set(p.payCheckNumber, doc)
+    if (c.do === 'nothing' || c.do === 'postpone') {
+      await new Promise((r) => setTimeout(r, c.do === 'postpone' ? c.afterMs : 90_000))
+      if (doc.status === 'WAITING') return err(14827)
+    } else {
+      await new Promise((r) => setTimeout(r, c.afterMs))
+      if (c.do === 'reject') doc.status = 'REJECTED'
+      else this.issue(p.payCheckNumber, c)
+    }
+    return doc.status === 'REJECTED' ? err(14828) : { id: Number(body.id), result: doc.result }
+  }
+
+  private checkPreSale(p: any, doc: PreDoc): number | null {
+    if (p.type !== 'SALE') return 14804
+    if (!p.items?.length) return 14810
+    let total = 0
+    for (const [i, it] of p.items.entries()) {
+      for (const f of ['name', 'mxik', 'unit', 'packageCode', 'ownerType', 'amount', 'price', 'taxPercent']) {
+        if (it[f] === undefined) return 14804
+      }
+      if (!it.sku || it.sku.length > 64) this.notes.push(`items[${i}].sku=${it.sku}`)
+      const known = this.mxik[it.mxik]
+      if (known && !known.some((k) => k.code === it.packageCode)) return 14825
+      if (this.marked.includes(it.mxik) && !it.mkCode?.length) return 14826
+      const d = this.money(`items[${i}].discount`, it.discount ?? 0)
+      total += this.money(`items[${i}].price`, it.price) * it.amount - d
+    }
+    if (new Set(p.items.map((i: any) => i.sku)).size !== p.items.length) this.notes.push('sku повторяется')
+    const paid = this.money('byCash', p.byCash) + this.money('byCard', p.byCard)
+    if (Math.abs(paid - total) > 5000) return 14807
+    doc.items = structuredClone(p.items)
+    return null
+  }
+
+  /** Сколько по строке продажи ещё можно вернуть. */
+  private left(saleId: number, line: any): number {
+    const back = this.refundsOf(saleId).flatMap((r) => r.params.items)
+    return line.amount - back.filter((b: any) => b.sku === line.sku && b.name === line.name).reduce((t: number, b: any) => t + b.amount, 0)
+  }
+
+  private checkPreRefund(p: any, doc: PreDoc): number | null {
+    const sale = this.receipts.find(
+      (r) => r.kind === 'sale' && (p.salePayCheckNumber ? r.payCheckNumber === p.salePayCheckNumber : r.id === p.saleId),
+    )
+    if (!sale) return 14829
+    doc.saleId = sale.id
+    const lines = sale.params.items as any[]
+    if (p.items === undefined) {
+      doc.items = lines.map((l) => ({ ...l, amount: this.left(sale.id, l), was: l.amount })).filter((l) => l.amount > 0)
+      return doc.items.length ? null : 14807
+    }
+    if (!p.items.length) return 14810
+    for (const it of p.items) {
+      let found = it.sku ? lines.filter((l) => l.sku === it.sku) : []
+      if (!found.length && (it.mxik || it.barcode)) {
+        found = lines.filter((l) => (it.mxik && l.mxik === it.mxik) || (it.barcode && l.barcode === it.barcode))
+        if (found.length > 1) found = found.filter((l) => l.name === it.name)
+      } else if (!found.length) found = lines.filter((l) => l.name === it.name)
+      if (!found[0]) return 14811
+      if (it.amount > this.left(sale.id, found[0]) + 1e-9) return 14807
+      doc.items.push({ ...found[0], amount: it.amount, was: found[0].amount })
+    }
+    if (p.byCash !== undefined || p.byCard !== undefined) this.notes.push('возврат предчеком: оплату передавать не нужно')
+    return null
+  }
+
+  /** Кассир нажал «Оплатить» в предчеке — сразу или позже, из раздела «Предчеки». */
+  issue(payCheck: string, c: { items?: (i: any[]) => any[]; payments?: Array<{ type: string; amount: number }> } = {}): void {
+    const doc = this.pre.get(payCheck)!
+    const p = doc.params
+    const items = (c.items ? c.items(structuredClone(doc.items)) : doc.items).map((i) => {
+      const discount = Math.round((i.discount ?? 0) * 100 * (i.was ? i.amount / i.was : 1)) / 100
+      return { ...i, discount, sum: Math.round((i.price * i.amount - discount) * 100) / 100 }
+    })
+    const total = Math.round(items.reduce((t, i) => t + i.sum, 0) * 100) / 100
+    const sent = [
+      { type: 'CASH', amount: p.byCash ?? total },
+      { type: 'CARD', amount: p.byCard ?? 0 },
+    ].filter((x) => x.amount > 0)
+    const payments = c.payments ?? sent
+    const of = (...t: string[]) => payments.filter((x) => t.includes(x.type)).reduce((a, x) => a + x.amount, 0)
+    this.openShift()
+    const rid = ++this.nextId
+    this.receipts.push({
+      id: rid,
+      kind: doc.method === 'sendPreReceipt' ? 'sale' : 'refund',
+      payCheckNumber: payCheck,
+      params: { ...p, items, byCash: of('CASH'), byCard: of('CARD', 'ONLINE') },
+      answer: null,
+      shift: this.shiftNo,
+      ...(doc.saleId ? { refundOf: doc.saleId } : {}),
+    })
+    doc.status = 'ISSUED'
+    doc.result = {
+      payCheckNumber: payCheck,
+      status: 'ISSUED',
+      type: 'SALE',
+      changed: !!(c.items || c.payments),
+      items: items.map(({ sku, name, amount, price, discount, sum }) => ({ sku, name, amount, price, discount, sum })),
+      payments,
+      total,
+    }
+  }
+
+  /** Кассир отклонил предчек в разделе «Предчеки». */
+  rejectPre(payCheck: string): void {
+    this.pre.get(payCheck)!.status = 'REJECTED'
   }
 
   /** Предчек открыт — касса занята им, пока кассир не закончит или не перестанут ждать. */
@@ -456,7 +617,12 @@ class FakePospoint {
     const id = Number(b.id)
     const p = b.params ?? {}
     if (this.scheme !== 'old' && ['getReceipt', 'getReceiptByPayCheckNumber'].includes(b.method)) return err(id, -32601)
-    if (this.scheme === 'reject' && /^register/.test(b.method)) return err(id, -32601)
+    if ((this.scheme === 'reject' || this.scheme === 'pre') && /^register/.test(b.method)) return err(id, -32601)
+    if (this.scheme === 'pre' && b.method === 'getPreReceiptStatus') {
+      const doc = this.pre.get(p.payCheckNumber)
+      if (!doc) return err(id, 14829)
+      return { id, result: doc.result ?? { payCheckNumber: p.payCheckNumber, status: doc.status } }
+    }
     switch (b.method) {
       case 'registerSaleFull':
         return this.sale(id, p, isTest)
@@ -523,7 +689,7 @@ class FakePospoint {
         return { id, result: { terminalId: 'LG420230637667', synced: true } }
       case 'getMxikInfo': {
         const pk = this.mxik[p.mxik]
-        return { id, result: pk ? [{ mxik: p.mxik, name: 'X', packages: pk }] : [] }
+        return { id, result: pk ? [{ mxik: p.mxik, name: 'X', packages: pk, label: this.marked.includes(p.mxik) ? 1 : 0 }] : [] }
       }
       default:
         return err(id, -32601)
@@ -759,6 +925,7 @@ beforeEach(() => {
   H.inv.unconsumed.clear()
   H.inv.failRelease = 0
   H.failInserts = 0
+  H.inv.failReserve = 0
   fake = new FakePospoint()
   H.fetch = fake.fetch
   H.invoke = null
@@ -1528,7 +1695,7 @@ describe('Pospoint по новой схеме «Автоввод»', () => {
     const r = await sell(one(freeId), cash(2_400_000))
     expect(r.ok).toBe(false)
     expect(r.error).not.toBeInstanceOf(M.pp.PospointOutcomeUnknownError)
-    expect(msg(r)).toMatch(/прямо в Pospoint/)
+    expect(msg(r)).toMatch(/чек не пробит.*«Автоввод данных чека»/)
     expect(fake.sales()).toHaveLength(0)
     expect(await pendingNames()).toEqual([])
     expect(stock()).toMatchObject({ consumed: 0, reserved: 0 })
@@ -1739,6 +1906,636 @@ describe('Pospoint по новой схеме «Автоввод»', () => {
     const r = await settle(M.processRefund({ originalFiscalId: row.id }))
     expect(r.ok, msg(r)).toBe(true)
     expect(fake.receipts.at(-1)!.params.idRefundReceipt).toBe(sale.id)
+  })
+})
+
+// ── «Автоввод»: предчеки ────────────────────────────────────────────────────
+
+describe('Pospoint «Автоввод» предчеками', () => {
+  const freeId = 'free-7f1f7a52-3a0e-4c53-9a3e-2d8f5f0c1a22'
+  const A = () => esf(1)
+  const B = () => esf(2, { class_code: MX_B, name: 'Свёрла' })
+  const one = (docId?: string) => mkBuild([cand(A(), 1000, 2_400_000)], docId)
+  const two = (docId?: string) => mkBuild([cand(A(), 2000, 4_800_000), cand(B(), 1000, 1_000_000)], docId)
+  const stockOf = (id: number) => H.inv.stock.get(9000 + id)!
+  const pendingOf = async (n: string) => (await M.pp.listPendingAttempts()).find(([k]: [string, any]) => k === n)?.[1]
+  const rjOf = (row: any) => JSON.parse(row.request_json)
+  const matchOf = (row: any) => H.matches.find((m) => m.id === row.match_id).items
+  /** Предчек, который остался открытым, хотя Pospoint ответил отказом. */
+  const openDoc = (): any => ({
+    method: 'sendPreReceipt',
+    params: { byCash: 24_000, byCard: 0 },
+    items: [{ sku: 'tb-9001', name: 'Товар-1', amount: 1, price: 24_000 }],
+    status: 'WAITING',
+  })
+  /** Чек уходит, пока идёт — делаем что-то в Pospoint. */
+  const start = (b: any, opts: any) => {
+    register(b)
+    return settle(M.fiscalize(b, { ...opts }))
+  }
+
+  beforeEach(() => {
+    fake.scheme = 'pre'
+    fake.shiftOpen = true
+    fake.shiftOpenedAt = Date.now() - 3600_000
+    M.auto.endPospointWait()
+    M.auto.openPospointResolve(null)
+  })
+  afterEach(() => {
+    expect(fake.notes).toEqual([])
+    M.sync._resetPospointHealthForTests()
+  })
+
+  it('кассир оформил — чек сохранён, остатки списаны, нашей ленты нет', async () => {
+    const r = await sell(two(freeId), { receivedCash: 3_000_000, receivedCard: 2_800_000, cardKind: 'corp' })
+    expect(r.ok, msg(r)).toBe(true)
+    expect(fake.count('sendPreReceipt')).toBe(1)
+    expect(fake.count('registerSaleFull')).toBe(0)
+    const sent = fake.calls.find((c) => c.method === 'sendPreReceipt')!.params
+    expect(sent).toMatchObject({ payCheckNumber: freeId, type: 'SALE', byCash: 30_000, byCard: 28_000, cardType: 1 })
+    expect(sent.items.map((i: any) => i.sku)).toEqual(['tb-9001', 'tb-9002'])
+    expect(H.fr).toHaveLength(1)
+    // Своего номера у предчека нет — пишем номер чека ФМ из отчёта смены.
+    expect(H.fr[0]).toMatchObject({
+      fiscal_sign: `pospoint:${freeId}`,
+      receipt_seq: String(fake.sales()[0]!.id),
+      terminal_id: 'LG420230637667',
+    })
+    expect(rjOf(H.fr[0])).toMatchObject({
+      method: 'sendPreReceipt',
+      receipt: { ReceivedCash: 3_000_000, ReceivedCard: 2_800_000 },
+      pospoint: { changed: false, total: 58_000 },
+    })
+    expect(H.fr[0].request_json).not.toContain(fake.key)
+    expect(stockOf(1)).toMatchObject({ consumed: 2000, reserved: 0 })
+    expect(H.prints).toEqual([])
+    expect(r.value).toMatchObject({ printedByPospoint: true })
+    expect(r.value.warning).toBeUndefined()
+    expect(await pendingNames()).toEqual([])
+    expect(errLogs()).toEqual([])
+  })
+
+  it('чек отложен в «Предчеки» и оформлен через 10 минут — дождались, второй не ушёл', async () => {
+    fake.preCashier = { do: 'postpone', afterMs: 5_000 }
+    const p = start(one(freeId), cash(2_400_000))
+    await vi.advanceTimersByTimeAsync(4_000)
+    expect(M.auto.getPospointWait()).toMatchObject({ payCheckNumber: freeId })
+    expect(M.auto.getPospointWait().postponed).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(M.auto.getPospointWait()).toMatchObject({ postponed: true })
+    expect(M.pp.isPospointForegroundBusy()).toBe(true)
+    fake.issue(freeId)
+    const r = await p
+    expect(r.ok, msg(r)).toBe(true)
+    expect(fake.count('sendPreReceipt')).toBe(1)
+    expect(H.fr).toHaveLength(1)
+    expect(stockOf(1)).toMatchObject({ consumed: 1000, reserved: 0 })
+    // Спрашиваем не чаще раза в 15 секунд.
+    expect(fake.count('getPreReceiptStatus')).toBeLessThanOrEqual(42)
+  })
+
+  it('кассир 90 секунд ничего не делал, а потом оформил — чек сохранён', async () => {
+    fake.preCashier = { do: 'nothing' }
+    const p = start(one(freeId), cash(2_400_000))
+    await vi.advanceTimersByTimeAsync(3 * 60_000)
+    fake.issue(freeId)
+    expect((await p).ok).toBe(true)
+    expect(H.fr).toHaveLength(1)
+  })
+
+  it('кассир отклонил — чек не пробит, документ свободен, повтор проходит под тем же номером', async () => {
+    fake.preCashier = { do: 'reject', afterMs: 8_000 }
+    const b = one(freeId)
+    const r = await sell(b, cash(2_400_000))
+    expect(r.error).not.toBeInstanceOf(M.pp.PospointOutcomeUnknownError)
+    expect(msg(r)).toMatch(/отклонён в Pospoint — он не пробит/)
+    expect(await pendingNames()).toEqual([])
+    expect(stockOf(1)).toMatchObject({ consumed: 0, reserved: 0 })
+    fake.preCashier = { do: 'issue', afterMs: 1_000 }
+    const r2 = await sell(b, { ...cash(2_400_000), msReceiptId: r.msReceiptId })
+    expect(r2.ok, msg(r2)).toBe(true)
+    expect(fake.sales()).toHaveLength(1)
+    expect(H.fr).toHaveLength(1)
+  })
+
+  it('связь оборвалась, пока кассир оформлял, — узнаём статус и сохраняем', async () => {
+    fake.preCashier = { do: 'postpone', afterMs: 200_000 }
+    const p = start(one(freeId), cash(2_400_000)) // ответа нет дольше 150 секунд
+    await vi.advanceTimersByTimeAsync(160_000)
+    fake.issue(freeId)
+    const r = await p
+    expect(r.ok, msg(r)).toBe(true)
+    expect(fake.count('sendPreReceipt')).toBe(1)
+    expect(H.fr).toHaveLength(1)
+  })
+
+  it('ответа не было и предчека в Pospoint нет — чек не пробит, документ свободен', async () => {
+    fake.inject('sendPreReceipt', { kind: 'hang' })
+    const r = await sell(one(freeId), cash(2_400_000))
+    expect(r.ok).toBe(false)
+    expect(r.error).not.toBeInstanceOf(M.pp.PospointOutcomeUnknownError)
+    expect(msg(r)).toMatch(/чек не пробит/)
+    expect(await pendingNames()).toEqual([])
+  })
+
+  it('ответа не было, предчека нет, а в смене прибавился чек — «не пробит» не говорим', async () => {
+    fake.inject('sendPreReceipt', { kind: 'phantom' })
+    const r = await sell(one(freeId), cash(2_400_000))
+    expect(r.error).toBeInstanceOf(M.pp.PospointOutcomeUnknownError)
+    expect(await pendingNames()).toEqual([freeId])
+    expect((await settle(M.settle.settlePendingAttempt(freeId))).value).toEqual({ status: 'manual' })
+  })
+
+  it.each([-32603, 36888])('ошибка %i, предчека нет, а отчёт смены не ответил — «не пробит» не говорим', async (code) => {
+    fake.inject('sendPreReceipt', { kind: 'error', codes: [code] })
+    fake.inject('getXReport', { kind: 'error', codes: [-32603] })
+    const r = await sell(one(freeId), cash(2_400_000))
+    expect(r.error).toBeInstanceOf(M.pp.PospointOutcomeUnknownError)
+    expect(await pendingNames()).toEqual([freeId])
+    // Отчёт прежний не снят — сравнить не с чем: решает кассир.
+    expect((await settle(M.settle.settlePendingAttempt(freeId))).value).toEqual({ status: 'manual' })
+  })
+
+  it('Pospoint закрыли посреди чека и открыли снова — ждём дальше и сохраняем', async () => {
+    fake.preCashier = { do: 'postpone', afterMs: 5_000 }
+    const p = start(one(freeId), cash(2_400_000))
+    await vi.advanceTimersByTimeAsync(30_000)
+    fake.down = true
+    await vi.advanceTimersByTimeAsync(3 * 60_000)
+    fake.down = false
+    fake.issue(freeId)
+    const r = await p
+    expect(r.ok, msg(r)).toBe(true)
+    expect(H.fr).toHaveLength(1)
+  })
+
+  it('«Не ждать» при открытом предчеке: повтор не шлёт второй, оформили позже — сохраняется сам за минуту', async () => {
+    fake.preCashier = { do: 'postpone', afterMs: 2_000 }
+    const b = one(freeId)
+    const p = start(b, cash(2_400_000))
+    await vi.advanceTimersByTimeAsync(20_000)
+    M.auto.stopPospointWait()
+    const r = await p
+    expect(r.error).toBeInstanceOf(M.pp.PospointOutcomeUnknownError)
+    expect(msg(r)).toMatch(/«Предчеки»/)
+    expect(M.auto.getPospointResolveTarget()).toBe(freeId)
+    expect(stockOf(1).reserved).toBe(0)
+    expect((await settle(M.settle.settlePendingAttempt(freeId))).value).toEqual({ status: 'waiting' })
+    // «Чека нет» и «оформлен» не принимаем: Pospoint сам говорит, что ждёт.
+    expect((await settle(M.settle.decidePendingByHand(freeId, 'absent', { sure: true }))).value).toEqual({ status: 'waiting' })
+    const again = await settle(M.fiscalize(b, { ...cash(2_400_000) }))
+    expect(again.error).toBeInstanceOf(M.pp.PospointOutcomeUnknownError)
+    expect(fake.count('sendPreReceipt')).toBe(1)
+
+    fake.issue(freeId)
+    vi.setSystemTime(Date.now() + 61_000)
+    await settle(M.sync.runPospointHealthOnce())
+    expect(H.fr).toHaveLength(1)
+    expect(await pendingNames()).toEqual([])
+    expect(stockOf(1)).toMatchObject({ consumed: 1000, reserved: 0 })
+  })
+
+  it('«Не ждать», потом отклонил в «Предчеках» — попытка снимается сама', async () => {
+    fake.preCashier = { do: 'postpone', afterMs: 2_000 }
+    const p = start(one(freeId), cash(2_400_000))
+    await vi.advanceTimersByTimeAsync(20_000)
+    M.auto.stopPospointWait()
+    await p
+    fake.rejectPre(freeId)
+    expect((await settle(M.settle.settlePendingAttempt(freeId))).value).toEqual({ status: 'cleared' })
+    expect(H.fr).toHaveLength(0)
+  })
+
+  it('Pospoint стёр свою базу: чеков в смене не прибавилось — снимаем, прибавился — решает кассир', async () => {
+    fake.preCashier = { do: 'postpone', afterMs: 2_000 }
+    const p = start(one(freeId), cash(2_400_000))
+    await vi.advanceTimersByTimeAsync(20_000)
+    M.auto.stopPospointWait()
+    await p
+    const journal = H.settings.get(SettingKey.PospointPending)!
+    fake.pre.clear()
+    expect((await settle(M.settle.settlePendingAttempt(freeId))).value).toEqual({ status: 'cleared' })
+
+    H.settings.set(SettingKey.PospointPending, journal)
+    fake.pre.set(freeId, { method: 'sendPreReceipt', params: { byCash: 24_000, byCard: 0 }, items: [{ name: 'Товар-1', amount: 1, price: 24_000 }], status: 'WAITING' })
+    fake.issue(freeId)
+    fake.pre.clear()
+    expect((await settle(M.settle.settlePendingAttempt(freeId))).value).toEqual({ status: 'manual' })
+    expect((await settle(M.settle.decidePendingByHand(freeId, 'done'))).value).toMatchObject({ status: 'saved' })
+    expect(H.fr).toHaveLength(1)
+  })
+
+  it('кассир убрал строку и уменьшил количество — у нас чек, подбор и остатки как в ОФД', async () => {
+    fake.preCashier = {
+      do: 'issue',
+      afterMs: 5_000,
+      items: (i) => [{ ...i[0], amount: 1 }],
+      payments: [{ type: 'CASH', amount: 24_000 }],
+    }
+    const r = await sell(two(freeId), cash(5_800_000))
+    expect(r.ok, msg(r)).toBe(true)
+    const rj = rjOf(H.fr[0])
+    expect(rj.receipt).toMatchObject({ ReceivedCash: 2_400_000, ReceivedCard: 0 })
+    expect(rj.receipt.Items).toHaveLength(1)
+    expect(rj.receipt.Items[0]).toMatchObject({ Name: 'Товар-1', SPIC: MX_A, Amount: 1000, Price: 2_400_000, VAT: 257_143 })
+    expect(rj.params.items).toHaveLength(1)
+    expect(rj.pospoint.sent.items).toHaveLength(2)
+    expect(matchOf(H.fr[0])).toMatchObject([{ esf_item_id: 1, quantity: 1000, price_tiyin: 2_400_000 }])
+    expect(H.matches.at(-1)).toMatchObject({ total_tiyin: 2_400_000, diff_tiyin: -3_400_000 })
+    expect(stockOf(1)).toMatchObject({ consumed: 1000, reserved: 0 })
+    expect(stockOf(2)).toMatchObject({ consumed: 0, reserved: 0 })
+    expect(r.value.warning).toMatch(/изменили/)
+    expect(errLogs().some((l: any) => /🚨.*не так, как отправляла касса/.test(l.message))).toBe(true)
+  })
+
+  it('кассир изменил состав, а запись в базу упала — повтор сохраняет и списывает то же, один раз', async () => {
+    H.failInserts = 3
+    fake.preCashier = { do: 'issue', afterMs: 5_000, items: (i) => [i[1]], payments: [{ type: 'CARD', amount: 10_000 }] }
+    const b = two(freeId)
+    const r1 = await sell(b, cash(5_800_000))
+    expect(r1.ok).toBe(false)
+    const r2 = await sell(b, { ...cash(5_800_000), msReceiptId: r1.msReceiptId })
+    expect(r2.ok, msg(r2)).toBe(true)
+    expect(r2.value.warning).toMatch(/изменили/)
+    expect(H.fr).toHaveLength(1)
+    expect(rjOf(H.fr[0]).receipt).toMatchObject({ ReceivedCash: 0, ReceivedCard: 1_000_000 })
+    expect(matchOf(H.fr[0])).toMatchObject([{ esf_item_id: 2, quantity: 1000 }])
+    expect(stockOf(1)).toMatchObject({ consumed: 0, reserved: 0 })
+    expect(stockOf(2)).toMatchObject({ consumed: 1000, reserved: 0 })
+    expect(fake.sales()).toHaveLength(1)
+  })
+
+  it('кассир добавил свой товар — он в чеке есть, остатки списаны по нашим, админу сказано', async () => {
+    fake.preCashier = {
+      do: 'issue',
+      afterMs: 5_000,
+      items: (i) => [...i, { name: 'Пакет', amount: 1, price: 1_000 }],
+      payments: [{ type: 'CASH', amount: 25_000 }],
+    }
+    const r = await sell(one(freeId), cash(2_400_000))
+    expect(r.ok, msg(r)).toBe(true)
+    expect(rjOf(H.fr[0]).receipt.Items.map((i: any) => i.Name)).toEqual(['Товар-1', 'Пакет'])
+    expect(rjOf(H.fr[0]).receipt.ReceivedCash).toBe(2_500_000)
+    expect(stockOf(1)).toMatchObject({ consumed: 1000, reserved: 0 })
+    expect(r.value.warning).toMatch(/изменили/)
+  })
+
+  it('поменял только оплату (часть онлайн) — сохраняем, как оплачено, без тревоги', async () => {
+    fake.preCashier = {
+      do: 'issue',
+      afterMs: 5_000,
+      payments: [
+        { type: 'CARD', amount: 14_000 },
+        { type: 'ONLINE', amount: 10_000 },
+      ],
+    }
+    const r = await sell(one(freeId), cash(2_400_000))
+    expect(r.ok, msg(r)).toBe(true)
+    expect(rjOf(H.fr[0]).receipt).toMatchObject({ ReceivedCash: 0, ReceivedCard: 2_400_000 })
+    expect(r.value.warning).toBeUndefined()
+    expect(errLogs()).toEqual([])
+  })
+
+  it('часть оформлена в долг — деньгами её не считаем и говорим об этом', async () => {
+    fake.preCashier = {
+      do: 'issue',
+      afterMs: 5_000,
+      payments: [
+        { type: 'CASH', amount: 20_000 },
+        { type: 'DEBT', amount: 4_000 },
+      ],
+    }
+    const r = await sell(one(freeId), cash(2_400_000))
+    expect(r.ok, msg(r)).toBe(true)
+    expect(rjOf(H.fr[0]).receipt).toMatchObject({ ReceivedCash: 2_000_000, ReceivedCard: 0 })
+    expect(r.value.warning).toMatch(/в долг/)
+  })
+
+  it('один товар двумя строками — у каждой свой артикул, состав не путается', async () => {
+    const b = mkBuild([cand(A(), 1000, 2_400_000), cand(A(), 3000, 6_000_000)], freeId)
+    const r = await sell(b, cash(8_400_000))
+    expect(r.ok, msg(r)).toBe(true)
+    const sent = fake.calls.find((c) => c.method === 'sendPreReceipt')!.params
+    expect(sent.items.map((i: any) => i.sku)).toEqual(['tb-9001', 'tb-9001-2'])
+    expect(rjOf(H.fr[0]).receipt.Items.map((i: any) => i.Amount)).toEqual([1000, 3000])
+    expect(r.value.warning).toBeUndefined()
+  })
+
+  it('единица из прихода не из справочника — берём из справочника, иначе Pospoint отвергнет чек', async () => {
+    fake.mxik[MX_A] = [
+      { code: 111, nameRu: 'кг' },
+      { code: 222, nameRu: 'шт' },
+    ]
+    H.settings.delete(SettingKey.PospointUnitsCache)
+    const r = await sell(one(freeId), cash(2_400_000))
+    expect(r.ok, msg(r)).toBe(true)
+    expect(fake.sales()[0]!.params.items[0]).toMatchObject({ packageCode: 222, unit: 'шт' })
+  })
+
+  it('справочник единиц у нас устарел — чек отвергнут, а повтор уходит уже с верной единицей', async () => {
+    fake.mxik[MX_A] = [{ code: 222, nameRu: 'шт' }] // в кэше кассы — 1461415
+    const b = one(freeId)
+    const r = await sell(b, cash(2_400_000))
+    expect(msg(r)).toMatch(/Чек не пробит/)
+    expect(await pendingNames()).toEqual([])
+    const r2 = await sell(b, { ...cash(2_400_000), msReceiptId: r.msReceiptId })
+    expect(r2.ok, msg(r2)).toBe(true)
+    expect(fake.sales()[0]!.params.items[0].packageCode).toBe(222)
+  })
+
+  it('в чеке маркированный товар — не пробит, кассиру названо какой', async () => {
+    fake.marked = [MX_B]
+    fake.mxik[MX_B] = [{ code: 1461415, nameRu: 'шт' }]
+    const r = await sell(two(freeId), cash(5_800_000))
+    expect(r.ok).toBe(false)
+    expect(msg(r)).toMatch(/маркировкой.*«Свёрла»/)
+    expect(await pendingNames()).toEqual([])
+    expect(stockOf(2)).toMatchObject({ consumed: 0, reserved: 0 })
+  })
+
+  for (const [name, bad] of [
+    ['оплата не списком', { payments: { CASH: 24_000 } }],
+    ['состав не списком', { items: { 0: { name: 'Товар-1' } } }],
+    ['пустая строка в составе', { items: [null] }],
+  ] as const) {
+    it(`чек оформлен, а ответ незнакомого вида (${name}) — сохранён один раз, «не пробит» не говорим`, async () => {
+      fake.preCashier = { do: 'issue', afterMs: 1_000 }
+      const issue = fake.issue.bind(fake)
+      fake.issue = (n: string, c?: any) => {
+        issue(n, c)
+        const doc = fake.pre.get(n)!
+        doc.result = { ...doc.result, ...bad }
+      }
+      const r = await sell(one(freeId), cash(2_400_000))
+      expect(r.ok, msg(r)).toBe(true)
+      expect(H.fr).toHaveLength(1)
+      expect(rjOf(H.fr[0]).receipt).toMatchObject({ ReceivedCash: 2_400_000, ReceivedCard: 0 })
+      expect(rjOf(H.fr[0]).receipt.Items).toMatchObject([{ Name: 'Товар-1', Amount: 1000, Price: 2_400_000 }])
+      expect(stockOf(1)).toMatchObject({ consumed: 1000, reserved: 0 })
+      expect(await pendingNames()).toEqual([])
+      if (!('payments' in bad)) expect(r.value.warning).toMatch(/не сказал, что в нём изменено/)
+    })
+  }
+
+  for (const code of [4240, 14825, 14826, 36909]) {
+    it(`код отказа ${code}, а предчек остался открытым, кассир оформил и база стёрлась — «не пробит» не говорим`, async () => {
+      fake.preCashier = { do: 'nothing' }
+      fake.inject('sendPreReceipt', { kind: 'error', codes: [code] })
+      fake.pre.set(freeId, openDoc())
+      const p = start(one(freeId), cash(2_400_000))
+      await vi.advanceTimersByTimeAsync(20_000)
+      fake.issue(freeId)
+      fake.pre.clear()
+      const r = await p
+      expect(r.ok).toBe(false)
+      expect(msg(r)).toMatch(/Неизвестно, оформлен ли чек/)
+      expect(await pendingNames()).toEqual([freeId])
+      expect(fake.sales()).toHaveLength(1)
+    })
+
+    it(`код отказа ${code}, а статус один раз не ответил — ждём открытый предчек и сохраняем его`, async () => {
+      fake.inject('sendPreReceipt', { kind: 'error', codes: [code] })
+      fake.inject('getPreReceiptStatus', { kind: 'hang' })
+      fake.pre.set(freeId, openDoc())
+      const p = start(one(freeId), cash(2_400_000))
+      await vi.advanceTimersByTimeAsync(60_000)
+      fake.issue(freeId)
+      const r = await p
+      expect(r.ok, msg(r)).toBe(true)
+      expect(H.fr).toHaveLength(1)
+      expect(fake.sales()).toHaveLength(1)
+      expect(await pendingNames()).toEqual([])
+    })
+  }
+
+  it('маркировка, предчек ждёт, Pospoint замолчал, «Не ждать» — исход неизвестен, попытка в журнале', async () => {
+    fake.mxik[MX_A] = [{ code: 1461415, nameRu: 'шт' }]
+    fake.marked = [MX_A]
+    fake.inject('sendPreReceipt', { kind: 'error', codes: [14823] })
+    fake.pre.set(freeId, openDoc())
+    const p = start(one(freeId), cash(2_400_000))
+    await vi.advanceTimersByTimeAsync(20_000)
+    fake.issue(freeId)
+    fake.down = true
+    await vi.advanceTimersByTimeAsync(40_000)
+    M.auto.stopPospointWait()
+    const r = await p
+    fake.down = false
+    expect(r.ok).toBe(false)
+    expect((r as any).error.outcomeUnknown).toBe(true)
+    expect(await pendingNames()).toEqual([freeId])
+  })
+
+  it('оплата в ответе не сходится с суммой чека — сохранён, кассиру и админу сказано', async () => {
+    fake.preCashier = { do: 'issue', afterMs: 1_000, payments: [{ type: 'CASH', amount: 30_000 }] }
+    const r = await sell(one(freeId), cash(2_400_000))
+    expect(r.ok, msg(r)).toBe(true)
+    expect(rjOf(H.fr[0]).receipt).toMatchObject({ ReceivedCash: 2_400_000, ReceivedCard: 0 })
+    expect(r.value.warning).toMatch(/оплата не сходится/)
+    expect(errLogs()).not.toEqual([])
+  })
+
+  it('незнакомый вид безналичной оплаты считаем картой', async () => {
+    fake.preCashier = { do: 'issue', afterMs: 1_000, payments: [{ type: 'CASH', amount: 10_000 }, { type: 'UZCARD', amount: 14_000 }] }
+    const r = await sell(one(freeId), cash(2_400_000))
+    expect(r.ok, msg(r)).toBe(true)
+    expect(rjOf(H.fr[0]).receipt).toMatchObject({ ReceivedCash: 1_000_000, ReceivedCard: 1_400_000 })
+    expect(r.value.warning).toBeUndefined()
+  })
+
+  it('кассир изменил состав, а сервер остатков один раз не ответил — списано по оформленному', async () => {
+    fake.preCashier = { do: 'issue', afterMs: 1_000, items: (i) => [{ ...i[0], amount: 1 }], payments: [{ type: 'CASH', amount: 24_000 }] }
+    const issue = fake.issue.bind(fake)
+    fake.issue = (n: string, c?: any) => {
+      issue(n, c)
+      H.inv.failReserve = 1
+    }
+    const r = await sell(two(freeId), cash(5_800_000))
+    expect(r.ok, msg(r)).toBe(true)
+    expect(stockOf(1)).toMatchObject({ consumed: 1000, reserved: 0 })
+    expect(stockOf(2)).toMatchObject({ consumed: 0, reserved: 0 })
+  })
+
+  it('пока чек ждал, в смене прибавился возврат — чужой номер чека к продаже не пишем', async () => {
+    fake.preCashier = { do: 'nothing' }
+    const p = start(one(freeId), cash(2_400_000))
+    await vi.advanceTimersByTimeAsync(100_000)
+    fake.issue(freeId)
+    fake.receipts.push({ ...fake.receipts.at(-1)!, id: ++fake.nextId, kind: 'refund', payCheckNumber: 'другой-R1' })
+    const r = await p
+    expect(r.ok, msg(r)).toBe(true)
+    expect(H.fr[0].receipt_seq).not.toBe(String(fake.nextId))
+  })
+
+  it('Pospoint вернул не ту строку — сохраняем ту, что вернул; второй раз она не вернётся', async () => {
+    const { row } = await saleFor(
+      [cand(A(), 1000, 2_400_000), cand(B(), 1000, 1_000_000)],
+      { cashTiyin: 3_400_000, cardTiyin: 0 },
+    )
+    fake.preCashier = { do: 'issue', afterMs: 1_000, items: () => [{ name: 'Товар-1', amount: 1, price: 24_000 }], payments: [{ type: 'CASH', amount: 24_000 }] }
+    const opts = { originalFiscalId: row.id, selectedItems: [{ originalItemIndex: 1, qtyMilli: 1000 }] }
+    const r = await settle(M.processRefund(opts))
+    expect(r.ok, msg(r)).toBe(true)
+    expect(r.value.warning).toMatch(/изменили/)
+    expect(JSON.parse(H.refunds[0].refunded_items_snapshot)).toEqual([{ originalItemIndex: 0, qtyMilli: 1000, refundTiyin: 2_400_000 }])
+    expect(H.refunds[0]).toMatchObject({ refund_cash_tiyin: 2_400_000, is_partial: 1 })
+  })
+
+  it('Pospoint вернул товар, которого в чеке нет, — возврат не пустой, повторить его нельзя', async () => {
+    const { row } = await saleFor([cand(A(), 1000, 2_400_000)], { cashTiyin: 2_400_000, cardTiyin: 0 })
+    fake.preCashier = { do: 'issue', afterMs: 1_000, items: () => [{ name: 'Чужой', amount: 1, price: 24_000 }] }
+    const r = await settle(M.processRefund({ originalFiscalId: row.id }))
+    expect(r.ok, msg(r)).toBe(true)
+    expect(r.value.warning).toMatch(/изменили/)
+    expect(H.refunds[0]).toMatchObject({ is_partial: 0, refund_cash_tiyin: 2_400_000 })
+    expect((await settle(M.processRefund({ originalFiscalId: row.id }))).ok).toBe(false)
+    expect(fake.receipts.filter((x) => x.kind === 'refund')).toHaveLength(1)
+  })
+
+  it('неверный ключ — чек не пробит, документ свободен', async () => {
+    fake.key = 'ДРУГОЙ'
+    const r = await sell(one(freeId), cash(2_400_000))
+    expect(msg(r)).toMatch(/ключ кассы/)
+    expect(await pendingNames()).toEqual([])
+  })
+
+  it('чек со старой схемы без ответа, а Pospoint уже новый — предчек с этим номером сохраняем', async () => {
+    fake.scheme = 'old'
+    fake.inject('registerSaleFull', { kind: 'commit-hang' })
+    fake.inject('getReceiptByPayCheckNumber', { kind: 'hang' }, { kind: 'hang' }, { kind: 'hang' })
+    const b = one(freeId)
+    const r1 = await sell(b, cash(2_400_000))
+    expect(r1.error).toBeInstanceOf(M.pp.PospointOutcomeUnknownError)
+    fake.scheme = 'pre'
+    // Предчека с таким номером нет — решает кассир, второй чек не уходит.
+    const r2 = await sell(b, { ...cash(2_400_000), msReceiptId: r1.msReceiptId })
+    expect(r2.error).toBeInstanceOf(M.pp.PospointOutcomeUnknownError)
+    expect(fake.count('sendPreReceipt')).toBe(0)
+    expect((await pendingOf(freeId)).pre).toBeUndefined()
+  })
+
+  // ── Возвраты ──
+
+  const sold = async (lines = [cand(A(), 2000, 4_800_000), cand(B(), 1000, 1_000_000)]) => {
+    fake.preCashier = { do: 'issue', afterMs: 1_000 }
+    const total = lines.reduce((t, l) => t + l.priceTiyin - l.discountTiyin, 0)
+    return saleFor(lines, { cashTiyin: total, cardTiyin: 0 })
+  }
+
+  it('возврат всего чека — по нашему номеру продажи, без строк', async () => {
+    const { row, sale } = await sold()
+    const r = await settle(M.processRefund({ originalFiscalId: row.id }))
+    expect(r.ok, msg(r)).toBe(true)
+    const sent = fake.calls.find((c) => c.method === 'sendRefundPreReceipt')!.params
+    expect(sent).toEqual({ payCheckNumber: `${sale.payCheckNumber}-R1`, salePayCheckNumber: sale.payCheckNumber })
+    expect(H.refunds).toHaveLength(1)
+    expect(H.refunds[0]).toMatchObject({ is_partial: 0, refund_cash_tiyin: 5_800_000, refund_card_tiyin: 0 })
+    expect(H.refunds[0].fiscal_sign).toBe(`pospoint:${sale.payCheckNumber}-R1`)
+    expect(stockOf(1).consumed).toBe(0)
+    expect(H.prints).toEqual([])
+    expect(r.value.warning).toBeUndefined()
+  })
+
+  it('частичный возврат — строка по нашему артикулу; деньги вернули картой — так и сохраняем', async () => {
+    const { row } = await sold()
+    fake.preCashier = { do: 'issue', afterMs: 1_000, payments: [{ type: 'CARD', amount: 24_000 }] }
+    const r = await settle(M.processRefund({ originalFiscalId: row.id, selectedItems: [{ originalItemIndex: 0, qtyMilli: 1000 }] }))
+    expect(r.ok, msg(r)).toBe(true)
+    expect(fake.calls.find((c) => c.method === 'sendRefundPreReceipt')!.params.items).toEqual([{ sku: 'tb-9001', amount: 1 }])
+    expect(H.refunds[0]).toMatchObject({ is_partial: 1, refund_cash_tiyin: 0, refund_card_tiyin: 2_400_000 })
+    expect(r.value.warning).toBeUndefined()
+  })
+
+  it('возвращали весь чек, а кассир оставил одну штуку — у нас частичный возврат, остаток вернуть можно', async () => {
+    const { row } = await sold()
+    fake.preCashier = { do: 'issue', afterMs: 1_000, items: (i) => [{ ...i[0], amount: 1 }], payments: [{ type: 'CASH', amount: 24_000 }] }
+    const r = await settle(M.processRefund({ originalFiscalId: row.id }))
+    expect(r.ok, msg(r)).toBe(true)
+    expect(H.refunds[0]).toMatchObject({ is_partial: 1, refund_cash_tiyin: 2_400_000 })
+    expect(JSON.parse(H.refunds[0].refunded_items_snapshot)).toEqual([{ originalItemIndex: 0, qtyMilli: 1000, refundTiyin: 2_400_000 }])
+    expect(r.value.warning).toMatch(/возврат изменили/)
+    fake.preCashier = { do: 'issue', afterMs: 1_000 }
+    const rest = await settle(
+      M.processRefund({
+        originalFiscalId: row.id,
+        selectedItems: [
+          { originalItemIndex: 0, qtyMilli: 1000 },
+          { originalItemIndex: 1, qtyMilli: 1000 },
+        ],
+      }),
+    )
+    expect(rest.ok, msg(rest)).toBe(true)
+    expect(H.refunds).toHaveLength(2)
+  })
+
+  it('чек старой схемы возвращается предчеком по его номеру; ИКПУ повторяется — строка по названию', async () => {
+    fake.scheme = 'old'
+    const lines = [cand(A(), 1000, 2_400_000), cand(esf(2, { name: 'Другой' }), 1000, 1_000_000)]
+    const { row, sale } = await saleFor(lines, { cashTiyin: 3_400_000, cardTiyin: 0 })
+    fake.scheme = 'pre'
+    fake.preCashier = { do: 'issue', afterMs: 1_000 }
+    const r = await settle(M.processRefund({ originalFiscalId: row.id, selectedItems: [{ originalItemIndex: 1, qtyMilli: 1000 }] }))
+    expect(r.ok, msg(r)).toBe(true)
+    const sent = fake.calls.find((c) => c.method === 'sendRefundPreReceipt')!.params
+    expect(sent.saleId).toBe(sale.id)
+    expect(H.refunds[0]).toMatchObject({ refund_cash_tiyin: 1_000_000 })
+    expect(fake.receipts.at(-1)!.params.items[0].name).toBe('Другой')
+  })
+
+  it('чек старой схемы, а под его номером в Pospoint теперь чужой — весь чек не вернётся', async () => {
+    fake.scheme = 'old'
+    const { row, sale } = await saleFor([cand(A(), 1000, 2_400_000)], { cashTiyin: 2_400_000, cardTiyin: 0 })
+    fake.scheme = 'pre'
+    fake.preCashier = { do: 'issue', afterMs: 1_000 }
+    sale.params.items = [{ name: 'Чужой', mxik: MX_C, amount: 1, price: 24_000 }]
+    const r = await settle(M.processRefund({ originalFiscalId: row.id }))
+    expect(r.ok).toBe(false)
+    expect(fake.receipts.filter((x) => x.kind === 'refund')).toHaveLength(0)
+    expect(H.refunds).toHaveLength(0)
+    expect(await pendingNames()).toEqual([])
+  })
+
+  it('Pospoint стёр чек продажи — возврат не прошёл, сказано почему, документ свободен', async () => {
+    const { row } = await sold()
+    fake.receipts.length = 0
+    const r = await settle(M.processRefund({ originalFiscalId: row.id }))
+    expect(r.error).not.toBeInstanceOf(M.pp.PospointOutcomeUnknownError)
+    expect(msg(r)).toMatch(/не нашёл чек продажи/)
+    expect(await pendingNames()).toEqual([])
+  })
+
+  it('возврат отклонён — не сохранён, повторить можно', async () => {
+    const { row } = await sold()
+    fake.preCashier = { do: 'reject', afterMs: 1_000 }
+    const r = await settle(M.processRefund({ originalFiscalId: row.id }))
+    expect(msg(r)).toMatch(/Возврат отклонён/)
+    expect(H.refunds).toHaveLength(0)
+    expect(await pendingNames()).toEqual([])
+    fake.preCashier = { do: 'issue', afterMs: 1_000 }
+    expect((await settle(M.processRefund({ originalFiscalId: row.id }))).ok).toBe(true)
+    expect(H.refunds).toHaveLength(1)
+  })
+
+  it('возврат отложен, не дождались, оформлен позже — сохраняется один раз', async () => {
+    const { row, sale } = await sold()
+    fake.preCashier = { do: 'postpone', afterMs: 1_000 }
+    const p = settle(M.processRefund({ originalFiscalId: row.id }))
+    await vi.advanceTimersByTimeAsync(20_000)
+    M.auto.stopPospointWait()
+    expect((await p).error).toBeInstanceOf(M.pp.PospointOutcomeUnknownError)
+    const key = `${sale.payCheckNumber}-R1`
+    fake.issue(key)
+    expect((await settle(M.settle.settlePendingAttempt(key))).value).toMatchObject({ status: 'saved' })
+    expect(H.refunds).toHaveLength(1)
+    expect(stockOf(1).consumed).toBe(0)
+  })
+
+  it('чек предчеком, а Pospoint вернули на старую схему — возврат отправляем оформлять в Pospoint', async () => {
+    const { row } = await sold()
+    fake.scheme = 'old'
+    const r = await settle(M.processRefund({ originalFiscalId: row.id }))
+    expect(msg(r)).toMatch(/прямо в Pospoint/)
+    expect(fake.count('registerRefundFull')).toBe(0)
   })
 })
 

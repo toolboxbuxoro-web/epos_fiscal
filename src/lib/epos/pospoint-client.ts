@@ -12,11 +12,13 @@
 //   - ответ на чек ждать не меньше 60 с, сервер запрос не обрывает;
 //   - защита от двойного чека — payCheckNumber + getReceiptByPayCheckNumber.
 //
-// Схема «Автоввод» (Mobilkassa, с декабря 2026): те же registerSaleFull и
-// registerRefundFull открывают в Pospoint предчек, чек оформляет кассир, и ответ
-// приходит только после этого — без фискального признака, номера ФМ и ссылки. А
-// getReceipt и getReceiptByPayCheckNumber отвечают -32601 «Method not found». По
-// второму и узнаём схему до отправки чека (detectScheme).
+// Схема «Автоввод» (Mobilkassa, с декабря 2026): касса открывает в Pospoint
+// предчек, чек оформляет кассир. Методы — sendPreReceipt, sendRefundPreReceipt и
+// getPreReceiptStatus; фискального признака, номера ФМ и ссылки в ответе нет, зато
+// есть состав и оплата, как оформил кассир. Старые методы отвечают -32601 «Method
+// not found» — по getReceiptByPayCheckNumber и узнаём схему до отправки чека
+// (detectScheme). В переходном режиме registerSaleFull и registerRefundFull сами
+// открывают предчек и отвечают номером чека без признака.
 
 import { fetch } from '@tauri-apps/plugin-http'
 
@@ -36,6 +38,13 @@ export const POSPOINT_RECEIPT_TIMEOUT_MS = 90_000
  * — с запасом на очередь у кассы; раньше ожидание прекращает сам кассир.
  */
 export const POSPOINT_CASHIER_TIMEOUT_MS = 30 * 60_000
+/**
+ * sendPreReceipt: Pospoint отвечает, когда чек оформлен, а через 90 секунд без
+ * действий кассира — «ждёт» (14827). Документация велит ждать не меньше 120 с.
+ */
+export const POSPOINT_PRE_TIMEOUT_MS = 150_000
+/** Как часто спрашивать, оформлен ли предчек: документация — раз в 15–30 секунд. */
+export const POSPOINT_PRE_POLL_MS = 15_000
 const SHORT_TIMEOUT_MS = 20_000
 /** Проверка схемы идёт перед каждым чеком — долго не ждём. */
 const SCHEME_TIMEOUT_MS = 10_000
@@ -197,6 +206,56 @@ export interface PospointReceiptAnswer {
   shiftNumber?: number
   /** «Автоввод»: номер последнего чека ФМ из X-отчёта — найти чек на soliq.uz. */
   fmReceiptSeq?: number
+  /** Отправлен методом sendPreReceipt: своего номера у чека нет, `id` = 0. */
+  preReceipt?: boolean
+}
+
+// ── «Автоввод»: предчеки ──────────────────────────────────────────────────
+
+export interface PospointPreSaleItem extends PospointSaleItem {
+  /** Наш артикул строки — по нему узнаём её в ответе и в возврате. */
+  sku: string
+}
+
+export interface PospointPreSaleParams {
+  /** Номер документа у нас: повтор под ним второй чек не создаёт. */
+  payCheckNumber: string
+  type: 'SALE'
+  items: PospointPreSaleItem[]
+  byCash: number
+  byCard: number
+  cardType?: 1 | 2
+}
+
+/** Строку продажи касса ищет по sku → ИКПУ или штрихкоду → названию. */
+export interface PospointPreRefundItem {
+  sku?: string
+  mxik?: string
+  barcode?: string
+  name?: string
+  amount: number
+}
+
+export interface PospointPreRefundParams {
+  payCheckNumber: string
+  /** Продажа, отправленная предчеком, — наш номер документа. */
+  salePayCheckNumber?: string
+  /** Продажа, пробитая по старой схеме, — result.id её чека. */
+  saleId?: number
+  /** Без строк — вернуть всё, что в чеке осталось. */
+  items?: PospointPreRefundItem[]
+}
+
+/** Суммы в сумах. Состав и оплата — как оформил кассир, а не как отправили мы. */
+export interface PospointPreResult {
+  payCheckNumber?: string
+  status: 'WAITING' | 'ISSUED' | 'REJECTED'
+  type?: string
+  /** Кассир что-то поменял. */
+  changed?: boolean
+  items?: Array<{ sku?: string; name?: string; amount?: number; price?: number; discount?: number; sum?: number }>
+  payments?: Array<{ type?: string; amount?: number }>
+  total?: number
 }
 
 /**
@@ -424,6 +483,27 @@ export class PospointClient {
   }
 
   /**
+   * Открыть предчек и ждать, пока кассир его оформит. Повтор под тем же номером
+   * безопасен. Ответ — только «оформлен»; «ждёт» и «отклонён» приходят ошибками
+   * 14827 и 14828 (см. preReceiptStateOf).
+   */
+  async sendPreReceipt(params: PospointPreSaleParams, wait: PospointWaitOptions): Promise<PospointPreResult> {
+    return validPre('sendPreReceipt', await this.call('sendPreReceipt', params, POSPOINT_PRE_TIMEOUT_MS, wait.onSend))
+  }
+
+  async sendRefundPreReceipt(params: PospointPreRefundParams, wait: PospointWaitOptions): Promise<PospointPreResult> {
+    return validPre(
+      'sendRefundPreReceipt',
+      await this.call('sendRefundPreReceipt', params, POSPOINT_PRE_TIMEOUT_MS, wait.onSend),
+    )
+  }
+
+  /** Что стало с предчеком. Нет такого — ошибка 14829. */
+  async getPreReceiptStatus(payCheckNumber: string): Promise<PospointPreResult> {
+    return validPre('getPreReceiptStatus', await this.call('getPreReceiptStatus', { payCheckNumber }, SHORT_TIMEOUT_MS))
+  }
+
+  /**
    * По какой схеме работает Pospoint. Спрашиваем поиском заведомо чужого номера:
    * ответ из базы Pospoint, ФМ не трогает, чек не создаёт. null — не узнали.
    */
@@ -565,6 +645,14 @@ function validReceipt(method: string, r: unknown): PospointReceiptAnswer {
   return x as PospointReceiptAnswer
 }
 
+function validPre(method: string, r: unknown): PospointPreResult {
+  const status = (r as { status?: unknown } | null)?.status
+  if (status !== 'WAITING' && status !== 'ISSUED' && status !== 'REJECTED') {
+    throw new PospointBadResponseError(method, `предчек без статуса: ${JSON.stringify(r)?.slice(0, 160)}`)
+  }
+  return r as PospointPreResult
+}
+
 function checkSuccess<T extends { success?: boolean }>(method: string, r: T): T {
   if (r && r.success === false) {
     throw new PospointError(method, [{ code: -2, message: 'касса ответила success: false' }])
@@ -594,6 +682,15 @@ export const POSPOINT_SCHEME_PROBE = 'scheme-check'
 /** «Method not found»: в схеме «Автоввод» этого метода больше нет. */
 export function isPospointMethodGone(e: unknown): boolean {
   return e instanceof PospointError && e.has(-32601)
+}
+
+/** Что ошибка говорит о самом предчеке; null — ничего. */
+export function preReceiptStateOf(e: unknown): 'waiting' | 'rejected' | 'absent' | null {
+  if (!(e instanceof PospointError)) return null
+  if (e.has(14827)) return 'waiting'
+  if (e.has(14828)) return 'rejected'
+  if (e.has(14829)) return 'absent'
+  return null
 }
 
 /** Коды, при которых чек МОГ пробиться: решать только после getReceiptByPayCheckNumber. */

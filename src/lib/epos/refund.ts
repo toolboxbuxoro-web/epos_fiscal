@@ -44,6 +44,7 @@ import {
   runPospointForeground,
   sendRefundPospoint,
 } from './pospoint'
+import type { PreActual } from './pospoint-prereceipt'
 import { isPospointSign } from './pospoint-autoinput'
 import {
   getDb,
@@ -204,6 +205,54 @@ interface RefundPlan {
   reason?: string
 }
 
+/**
+ * План возврата, каким его оформил кассир в Pospoint («Автоввод»): строки,
+ * количество и способ возврата денег. Вернули не всё — возврат частичный, иначе
+ * остаток чека потом не вернуть. Вернули не ту строку, что просили, — ищем её в
+ * чеке продажи по названию.
+ */
+function refundAsIssued(plan: RefundPlan, actual: PreActual | undefined, saleItems: JsonRpcItem[]): RefundPlan {
+  if (!actual) return plan
+  const paid = { refundCash: actual.cash, refundCard: actual.card }
+  if (!actual.itemsChanged) return { ...plan, ...paid }
+  const saleIndexOf = (i: number) => plan.snapshotEntries[i]?.originalItemIndex ?? i
+  const taken = new Set(actual.lines.filter((l) => plan.refundItems[l.index]).map((l) => saleIndexOf(l.index)))
+  const lines = actual.lines.flatMap((l) => {
+    const planned = plan.refundItems[l.index]
+    if (planned) return [{ ...l, it: planned, saleIndex: saleIndexOf(l.index) }]
+    const saleIndex = saleItems.findIndex((s, i) => s.Name === l.name && !taken.has(i))
+    if (saleIndex < 0) return []
+    taken.add(saleIndex)
+    return [{ ...l, it: saleItems[saleIndex]!, saleIndex }]
+  })
+  // Ни одной строки не узнали: держим те, что отправляли. С пустым возвратом
+  // те же товары можно было бы вернуть в ОФД ещё раз.
+  if (lines.length === 0) return { ...plan, ...paid }
+  const less = plan.refundItems.some((p, i) => (lines.find((l) => l.index === i)?.amount ?? 0) < p.Amount)
+  return {
+    ...plan,
+    ...paid,
+    isPartial: plan.isPartial || less,
+    refundItems: lines.map((l) => {
+      const { it } = l
+      const pct = it.VATPercent ?? 0
+      return {
+        ...it,
+        Amount: l.amount,
+        Price: l.gross,
+        Discount: l.discount,
+        VAT: pct > 0 ? Math.round(((l.gross - l.discount) * pct) / (100 + pct)) : 0,
+      }
+    }),
+    snapshotEntries: lines.map((l) => ({
+      originalItemIndex: l.saleIndex,
+      qtyMilli: l.amount,
+      refundTiyin: l.gross - l.discount,
+    })),
+    refundItemsTotal: lines.reduce((s, l) => s + l.gross - l.discount, 0),
+  }
+}
+
 async function processRefundImpl(opts: ProcessRefundOptions): Promise<ProcessRefundResult> {
   // 1. Грузим оригинал и предыдущие refund'ы (для проверки over-refund).
   const original = await loadOriginal(opts.originalFiscalId)
@@ -235,7 +284,7 @@ async function processRefundImpl(opts: ProcessRefundOptions): Promise<ProcessRef
   // Pospoint — сохраняем ЕЁ (строки и суммы из журнала), а не то, что кассир
   // выбрал сейчас; не нашлась — пробиваем заново под тем же номером.
   let pospointPayCheck = ''
-  let recovered: { fiscal: FiscalReceiptInfo; requestJson: string } | null = null
+  let recovered: { fiscal: FiscalReceiptInfo; requestJson: string; warning?: string } | null = null
   let priorPlan: RefundPlan | null = null
   if (fiscalBackend === 'pospoint' && !testMode) {
     pospointPayCheck = pospointRefundPayCheck(
@@ -251,8 +300,12 @@ async function processRefundImpl(opts: ProcessRefundOptions): Promise<ProcessRef
         await clearPendingAttempt(pospointPayCheck)
         throw new RefundAlreadyExistsError(dup)
       }
-      priorPlan = prior.pending.snapshot as RefundPlan
-      recovered = { fiscal: mapPospointAnswer(prior.answer), requestJson: prior.pending.requestJson }
+      priorPlan = refundAsIssued(prior.pending.snapshot as RefundPlan, prior.pending.actual, originalReceipt.Items)
+      recovered = {
+        fiscal: mapPospointAnswer(prior.answer),
+        requestJson: prior.pending.requestJson,
+        ...(prior.pending.warning ? { warning: prior.pending.warning } : {}),
+      }
       await log.warn('refund', 'Pospoint: прошлая попытка возврата пробита — сохраняю её, новый возврат не отправляю', {
         payCheckNumber: pospointPayCheck,
         fiscalSign: prior.answer.fiscalSign,
@@ -261,8 +314,8 @@ async function processRefundImpl(opts: ProcessRefundOptions): Promise<ProcessRef
   }
 
   const plan = priorPlan ?? planRefund(opts, originalReceipt, previousRefunds)
-  const { isPartial, refundItems, snapshotEntries, refundItemsTotal, refundQr } = plan
-  let { refundCash, refundCard } = plan
+  const { refundQr } = plan
+  let { isPartial, refundItems, snapshotEntries, refundItemsTotal, refundCash, refundCard } = plan
   const refundTotal = refundCash + refundCard + refundQr
 
   // 4. Тестовый режим — skip Communicator + /unconsume.
@@ -311,6 +364,7 @@ async function processRefundImpl(opts: ProcessRefundOptions): Promise<ProcessRef
     if (recovered) {
       fiscal = recovered.fiscal
       requestJson = recovered.requestJson
+      warning = recovered.warning
     } else if (fiscalBackend === 'fiscaldrive') {
       const r = await sendRefundFiscalDrive(original, refundItems, refundCash, refundCard)
       fiscal = r.fiscal
@@ -327,6 +381,8 @@ async function processRefundImpl(opts: ProcessRefundOptions): Promise<ProcessRef
       const built = buildPospointRefund({
         originalRequestJson: original.fr.request_json,
         originalReceiptSeq: original.fr.receipt_seq,
+        originalFiscalSign: original.fr.fiscal_sign,
+        full: !isPartial,
         lines: refundItems,
         originalIndexes,
         refundCash,
@@ -358,7 +414,13 @@ async function processRefundImpl(opts: ProcessRefundOptions): Promise<ProcessRef
       })
       fiscal = r.fiscal
       requestJson = r.requestJson
-      if (r.paid) {
+      if (r.actual) {
+        ;({ isPartial, refundItems, snapshotEntries, refundItemsTotal, refundCash, refundCard } = refundAsIssued(
+          plan,
+          r.actual,
+          originalReceipt.Items,
+        ))
+      } else if (r.paid) {
         // Кассир поменял способ возврата в Pospoint — сохраняем, как вернули.
         refundCash = r.paid.cash
         refundCard = r.paid.card
@@ -578,9 +640,12 @@ async function processRefundImpl(opts: ProcessRefundOptions): Promise<ProcessRef
   // Если совсем нет уверенности (refund < 1% или большой sparse-чек)
   // — кладовщик скорректирует через bulkImport или admin UI.
   if (isPartial) {
+    // Доля — от стоимости товаров, а не от полученных денег: при скидке на весь
+    // чек или долге денег меньше, и вернулось бы больше, чем продано.
     const origTotal =
+      originalReceipt.Items.reduce((s, i) => s + i.Price - (i.Discount ?? 0), 0) ||
       originalReceipt.ReceivedCash + originalReceipt.ReceivedCard
-    const ratio = origTotal > 0 ? refundItemsTotal / origTotal : 0
+    const ratio = origTotal > 0 ? Math.min(1, refundItemsTotal / origTotal) : 0
     await tryUnconsumeProportional(original, refundDbId, fiscal.FiscalSign, ratio)
   } else {
     await tryUnconsume(original, refundDbId, fiscal.FiscalSign)

@@ -23,6 +23,8 @@ import {
   parseTasklist,
   pospointUi,
   setLastPospointDiagnosis,
+  setPospointNewScheme,
+  diagnosisTexts,
   takeSystemSnapshot,
   type ProcRow,
   type SystemSnapshot,
@@ -111,6 +113,11 @@ describe('кто здесь Pospoint', () => {
     expect(isPospointProcess(row('Pospoint.exe'), null)).toBe(true)
     expect(isPospointProcess(row('PosPoint Desktop.exe'), null)).toBe(true)
     expect(isPospointProcess(row('app.exe', 'Pospoint 1.0.591'), null)).toBe(true)
+    // Новая версия называется Mobilkassa.
+    for (const name of ['Mobilkassa.exe', 'Mobil Kassa.exe', 'mobkassa.exe', 'MobileKassa.exe']) {
+      expect(isPospointProcess(row(name), null), name).toBe(true)
+    }
+    expect(isPospointProcess(row('app.exe', 'Mobilkassa — Ритейл'), null)).toBe(true)
   })
   it('вкладка браузера, папка или чат «про Pospoint» — не Pospoint', () => {
     expect(isPospointProcess(row('chrome.exe', 'Pospoint ERP API — Google Chrome'), null)).toBe(false)
@@ -215,6 +222,21 @@ describe('диагноз', () => {
     const d = dx(snap({ processes: [chrome] }), 'Pospoint.exe')
     expect(d.kind).toBe('not-running')
     expect(d.pospoint).toEqual([])
+  })
+})
+
+describe('подсказка кассиру зависит от версии Pospoint', () => {
+  it('старая — «Режим интеграции», новая — «Автоввод данных чека»', () => {
+    expect(diagnosisTexts('unknown').action).toMatch(/Режим интеграции/)
+    setPospointNewScheme(true)
+    try {
+      for (const kind of ['not-running', 'not-listening', 'unknown'] as const) {
+        expect(diagnosisTexts(kind).action).toMatch(/Автоввод данных чека/)
+        expect(diagnosisTexts(kind).action).not.toMatch(/Режим интеграции/)
+      }
+    } finally {
+      setPospointNewScheme(false)
+    }
   })
 })
 

@@ -22,6 +22,7 @@ import { listLogs, type LogRow } from '@/lib/log'
 import { getInventorySseStatus } from '@/lib/inventory'
 import { getSetting, SettingKey } from '@/lib/db'
 import { subscribePollerStatus } from '@/lib/poller-runtime'
+import { diagnosisTexts } from '@/lib/epos/pospoint-probe'
 import { getPospointHealth, type PospointHealth } from '@/lib/epos/pospoint-sync'
 import type { PollerStatus } from '@/lib/moysklad/poller'
 
@@ -100,7 +101,7 @@ function pospointIssue(pp: PospointHealth): SystemIssue | null {
     case 'down':
       if (pp.healing) return err('down', 'Pospoint не принимает чеки', 'Касса сама включает «Режим интеграции» — подождите несколько секунд')
       if (pp.diagnosis && pp.diagnosis.kind !== 'unknown') return err('down', pp.diagnosis.title, pp.diagnosis.action)
-      return err('down', 'Pospoint не отвечает', 'Откройте программу Pospoint, войдите и включите «Режим интеграции». Уже включён — выключите и включите снова')
+      return err('down', 'Pospoint не отвечает', diagnosisTexts('unknown').action)
     case 'fm-disconnected':
       return err('fm', 'Pospoint: фискальный модуль не подключён', 'Проверьте USB-ридер ФМ')
     default:

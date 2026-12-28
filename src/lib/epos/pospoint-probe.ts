@@ -167,9 +167,9 @@ export function parseTasklist(out: string): ProcRow[] {
 
 // ── Кто здесь Pospoint ────────────────────────────────────────────────────
 
-const POSPOINT_NAME_RX = /pos\s*point|mobkassa/i
+const POSPOINT_NAME_RX = /pos\s*point|mob(ile?)?\s*kassa/i
 /** Заголовок окна, НАЧИНАЮЩИЙСЯ с Pospoint (не вкладка браузера про Pospoint). */
-const POSPOINT_TITLE_RX = /^\s*(pos\s*point|mobkassa)/i
+const POSPOINT_TITLE_RX = /^\s*(pos\s*point|mob(ile?)?\s*kassa)/i
 /**
  * Чьи окна могут называться «Pospoint …», не будучи им: браузеры, мессенджеры,
  * сама касса и установщик Pospoint (PosPointSetup.exe / .tmp) — в нём ничего не
@@ -263,12 +263,36 @@ const TEXTS: Record<PospointDiagnosisKind, { title: string; action: string }> = 
   },
 }
 
+/** Где в новом Pospoint включается приём чеков из нашей программы. */
+export const AUTO_INPUT_SWITCH = '«Автоввод данных чека» (Настройки → Касса и режим → Кассовый режим)'
+
+/** Что меняется в текстах, когда Pospoint на схеме «Автоввод»: «Режима интеграции» в нём нет. */
+const NEW_SCHEME_ACTIONS: Partial<Record<PospointDiagnosisKind, string>> = {
+  updating: `Дождитесь конца установки, откройте Pospoint, войдите и проверьте, что включён ${AUTO_INPUT_SWITCH}.`,
+  'not-running': `Откройте Pospoint и войдите. Чеки принимаются, пока он открыт и включён ${AUTO_INPUT_SWITCH}.`,
+  'not-listening': `В Pospoint выключите и включите ${AUTO_INPUT_SWITCH}. Если Pospoint просит войти — сначала войдите.`,
+  'other-address': `В Pospoint включите «Использовать локальный адрес», затем выключите и включите ${AUTO_INPUT_SWITCH}.`,
+  unknown: `Откройте Pospoint, войдите и включите ${AUTO_INPUT_SWITCH} и там же «Использовать локальный адрес». Уже включены — выключите и включите «Автоввод» снова.`,
+}
+
+let newScheme = false
+
+/** Какую схему Pospoint видели последней — от неё зависят подсказки кассиру. */
+export function setPospointNewScheme(v: boolean): void {
+  newScheme = v
+}
+
+export function isPospointNewScheme(): boolean {
+  return newScheme
+}
+
 export function diagnosisTexts(kind: PospointDiagnosisKind): { title: string; action: string } {
-  return TEXTS[kind]
+  const action = newScheme ? NEW_SCHEME_ACTIONS[kind] : undefined
+  return action ? { ...TEXTS[kind], action } : TEXTS[kind]
 }
 
 export function withKind(d: PospointDiagnosis, kind: PospointDiagnosisKind): PospointDiagnosis {
-  return { ...d, kind, ...TEXTS[kind] }
+  return { ...d, kind, ...diagnosisTexts(kind) }
 }
 
 export function diagnosePospoint(
@@ -289,7 +313,7 @@ export function diagnosePospoint(
     ...(snap.error ? { error: snap.error } : {}),
   }
   const make = (kind: PospointDiagnosisKind): PospointDiagnosis => {
-    const d: PospointDiagnosis = { kind, ...TEXTS[kind], ...base }
+    const d: PospointDiagnosis = { kind, ...diagnosisTexts(kind), ...base }
     if (kind === 'port-busy') {
       const other = base.portListeners.find((l) => !ppPids.has(l.pid))
       if (other?.name) d.title = `Порт Pospoint занят другой программой (${other.name})`

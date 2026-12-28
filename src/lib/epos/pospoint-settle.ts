@@ -7,8 +7,10 @@
  *   - точно не пробита — снимаем запись;
  *   - ФМ мог подписать чек мимо Pospoint — оставляем до сверки человеком;
  *   - касса не ответила — ничего не меняем;
- *   - схема «Автоввод»: спросить Pospoint нельзя — решает кассир
- *     (decidePendingByHand), а касса сверяет его ответ с X-отчётом.
+ *   - предчек «Автоввода» ещё открыт в Pospoint — ждём, пока кассир его
+ *     оформит или отклонит;
+ *   - Pospoint сказать не может (переходный режим, стёр свою базу) — решает
+ *     кассир (decidePendingByHand), а касса сверяет его ответ с X-отчётом.
  */
 
 import { AlreadyFiscalizedError, completePospointSale } from './fiscalize'
@@ -16,6 +18,7 @@ import { log } from '@/lib/log'
 import {
   attemptTotals,
   clearPendingAttempt,
+  findOutcome,
   getPendingAttempt,
   getPospointClient,
   pospointEvidence,
@@ -26,7 +29,7 @@ import {
   type ShiftDelta,
 } from './pospoint'
 import { displayFiscalSign, isPospointSign, pospointSignOf } from './pospoint-autoinput'
-import { isPospointMethodGone, type PospointReceiptAnswer } from './pospoint-client'
+import type { PospointReceiptAnswer } from './pospoint-client'
 import { completePospointRefund, RefundAlreadyExistsError } from './refund'
 
 export type SettleResult =
@@ -37,6 +40,8 @@ export type SettleResult =
   | { status: 'blocked' }
   /** Касса не ответила на поиск — разберём позже. */
   | { status: 'unknown' }
+  /** Предчек открыт в Pospoint: кассир его ещё не оформил. */
+  | { status: 'waiting' }
   /** «Автоввод»: оформлен ли чек, скажет только кассир. */
   | { status: 'manual' }
   /** Пробита, но сохранить не удалось — запись остаётся. */
@@ -49,24 +54,18 @@ export async function settlePendingAttempt(
   const pending = await getPendingAttempt(payCheckNumber)
   if (!pending) return { status: 'none' }
   const client = await getPospointClient({ background: opts.background })
-  let found: PospointReceiptAnswer | null
-  if (pending.answer) {
-    found = pending.answer
-  } else {
-    try {
-      found = await client.getReceiptByPayCheckNumber(payCheckNumber)
-    } catch (e) {
-      return { status: isPospointMethodGone(e) ? 'manual' : 'unknown' }
-    }
-    // Чек ушёл по схеме «Автоввод»: «не найден» не доказывает, что его нет.
-    if (!found && pending.autoInput) return { status: 'manual' }
-  }
-  if (found) {
-    const fiscalSign = found.fiscalSign ?? ''
+  const outcome = await findOutcome(client, payCheckNumber, pending, 1)
+  if (outcome.status === 'found') {
+    const fiscalSign = outcome.answer.fiscalSign ?? ''
+    const { warning } = outcome.pending
     try {
       const r =
         pending.kind === 'sale' ? await completePospointSale(payCheckNumber) : await completePospointRefund(payCheckNumber)
-      return r ? { status: 'saved', fiscalSign } : { status: 'failed', fiscalSign, error: 'в журнале нет данных попытки' }
+      // Пока ждали очереди, попытку разобрала другая проверка.
+      if (!r && !(await getPendingAttempt(payCheckNumber))) return { status: 'none' }
+      return r
+        ? { status: 'saved', fiscalSign, ...(warning ? { warning } : {}) }
+        : { status: 'failed', fiscalSign, error: 'в журнале нет данных попытки' }
     } catch (e) {
       const savedSign =
         e instanceof AlreadyFiscalizedError
@@ -82,6 +81,7 @@ export async function settlePendingAttempt(
       return { status: 'failed', fiscalSign, error: e instanceof Error ? e.message : String(e) }
     }
   }
+  if (outcome.status !== 'absent') return { status: outcome.status }
   if (pending.fmMaySigned) return { status: 'blocked' }
   await clearPendingAttempt(payCheckNumber)
   return { status: 'cleared' }
@@ -122,10 +122,19 @@ async function review(payCheckNumber: string, pending: PendingAttempt) {
   return { info, after }
 }
 
-/** Что отправляли и что говорит X-отчёт. null — попытка уже разобрана. */
-export async function reviewPendingAttempt(payCheckNumber: string): Promise<PendingReview | null> {
+/**
+ * Что отправляли и что говорит X-отчёт; `evidence: false` — без отчёта, если
+ * исход знает сам Pospoint. null — попытка уже разобрана.
+ */
+export async function reviewPendingAttempt(
+  payCheckNumber: string,
+  opts: { evidence?: boolean } = {},
+): Promise<PendingReview | null> {
   const pending = await getPendingAttempt(payCheckNumber)
-  return pending ? (await review(payCheckNumber, pending)).info : null
+  if (!pending) return null
+  if (opts.evidence !== false) return (await review(payCheckNumber, pending)).info
+  const totals = attemptTotals(pending.requestJson)
+  return { payCheckNumber, kind: pending.kind, at: pending.at, ...totals, delta: null, verdict: 'unknown' }
 }
 
 /**
@@ -148,6 +157,11 @@ export async function decidePendingByHand(
   const pending = await getPendingAttempt(payCheckNumber)
   if (!pending) return { status: 'none' }
   if (pending.answer) return settlePendingAttempt(payCheckNumber)
+  if (pending.pre) {
+    // Пока кассир думал, Pospoint мог ответить сам — его слово точнее.
+    const now = await settlePendingAttempt(payCheckNumber)
+    if (now.status !== 'manual') return now
+  }
   const what = pending.kind === 'sale' ? 'чек' : 'возврат'
   const source = pending.kind === 'sale' ? 'fiscalize' : 'refund'
   const { info, after } = await review(payCheckNumber, pending)
@@ -214,6 +228,8 @@ export function describeSettleResult(r: SettleResult): string {
       return 'Касса этот чек не пробила — попытка снята, можно пробивать заново.'
     case 'blocked':
       return 'Фискальный модуль мог подписать чек без записи в Pospoint. Сверьте последний чек в Pospoint и в кабинете soliq.uz, затем снимите попытку в Настройки → Pospoint.'
+    case 'waiting':
+      return 'Чек ещё не оформлен: он ждёт в Pospoint, в разделе «Предчеки». Оформите его там или отклоните.'
     case 'manual':
       return 'Pospoint не говорит, оформлен ли этот чек. Посмотрите в Pospoint и ответьте в окне «Оформлен ли чек?».'
     case 'unknown':

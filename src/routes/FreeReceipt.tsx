@@ -131,7 +131,7 @@ export default function FreeReceipt() {
       if (r.status === 'saved' || r.status === 'cleared' || r.status === 'none') {
         setLeftover(null)
         toast.success(text, { duration: 8000 })
-      } else if (r.status === 'manual') {
+      } else if (r.status === 'manual' || r.status === 'waiting') {
         openPospointResolve(leftover.key)
       } else {
         toast.error(text, { duration: 10000 })

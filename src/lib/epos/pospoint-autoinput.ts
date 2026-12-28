@@ -1,8 +1,8 @@
 /**
  * Схема Pospoint «Автоввод» (с декабря 2026): касса отправляет чек, он
  * открывается в Pospoint предчеком, кассир проверяет его и нажимает «Оплатить»,
- * Pospoint сам печатает чек и шлёт его в ОФД. Нам возвращается только номер
- * чека — без фискального признака, номера ФМ и ссылки для QR.
+ * Pospoint сам печатает чек и шлёт его в ОФД. Нам возвращается состав и оплата,
+ * как оформил кассир, — без фискального признака, номера ФМ и ссылки для QR.
  *
  * Здесь то, что нужно и логике, и экранам:
  *   - ключ чека вместо признака (`pospoint:<номер документа>`);
@@ -76,6 +76,8 @@ export interface PospointWait {
   lines: number
   /** Когда ушёл в Pospoint (epoch ms). */
   since: number
+  /** Кассир отложил чек: он ждёт в Pospoint, в разделе «Предчеки». */
+  postponed?: boolean
 }
 
 let wait: { info: PospointWait; ctrl: AbortController } | null = null
@@ -90,6 +92,13 @@ export function beginPospointWait(info: PospointWait): AbortSignal {
   wait = { info, ctrl }
   notifyPospointUi()
   return ctrl.signal
+}
+
+/** Pospoint ответил «ждёт»: окна с чеком на экране уже нет, он в «Предчеках». */
+export function postponePospointWait(): void {
+  if (!wait || wait.info.postponed) return
+  wait = { ...wait, info: { ...wait.info, postponed: true } }
+  notifyPospointUi()
 }
 
 export function endPospointWait(): void {

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { CircleCheck, OctagonAlert, RefreshCw } from 'lucide-react'
 import { getPospointHealth, recheckPospointNow, type PospointHealth } from '@/lib/epos/pospoint-sync'
+import { diagnosisTexts } from '@/lib/epos/pospoint-probe'
 import { Button } from '@/components/ui'
 
 /** Сколько держать зелёную полосу «снова работает». */
@@ -81,8 +82,7 @@ export function PospointBanner() {
                 <strong>{d?.title ?? 'Pospoint не отвечает'}</strong>
                 <span className="ml-1">— чеки сейчас не пробиваются.</span>
                 <div className="mt-1 text-ink">
-                  {d?.action ??
-                    'Откройте Pospoint и войдите, включите «Режим интеграции» (значок вверху экрана). Уже включён — выключите и включите снова.'}
+                  {d?.action ?? diagnosisTexts('unknown').action}
                 </div>
                 <div className="mt-1 text-caption text-ink-muted">
                   Как только Pospoint ответит, эта полоса исчезнет сама.

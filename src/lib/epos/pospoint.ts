@@ -17,10 +17,13 @@
 // запуск того же документа сначала спрашивает Pospoint, пробит ли он.
 //
 // Схема «Автоввод» (Pospoint с декабря 2026) — отдельный путь: чек оформляет
-// кассир в окне Pospoint, признака и поиска по номеру нет. Узнаём её перед
-// каждым чеком (detectPospointScheme); отправка — registerByCashier; неизвестный
-// исход разбирает кассир, а касса сверяет его ответ с X-отчётом
-// (pospointEvidence, pospoint-settle.ts).
+// кассир в окне Pospoint, признака в ответе нет. Узнаём её перед каждым чеком
+// (detectPospointScheme). Отправка — sendByCashier: сначала предчеком
+// (registerPreReceipt), его судьбу Pospoint говорит сам (getPreReceiptStatus), а
+// состав и оплату сохраняем, как оформил кассир (keepIssued). Нет этих методов
+// (переходный режим) — старым методом (registerByCashier); тогда неизвестный исход
+// разбирает кассир, а касса сверяет его ответ с X-отчётом (pospointEvidence,
+// pospoint-settle.ts).
 
 import { getSetting, setSetting, SettingKey } from '@/lib/db'
 import { log } from '@/lib/log'
@@ -28,12 +31,20 @@ import { formatGoTime, type JsonRpcZReportInfo } from './jsonrpc-client'
 import {
   isPospointMethodGone,
   isPospointOutcomeUnknown,
+  POSPOINT_CASHIER_TIMEOUT_MS,
+  POSPOINT_PRE_POLL_MS,
   POSPOINT_TEST_KEY,
   PospointBadResponseError,
   PospointClient,
   PospointError,
   PospointNoAnswerError,
   PospointUnavailableError,
+  preReceiptStateOf,
+  type PospointPreRefundItem,
+  type PospointPreRefundParams,
+  type PospointPreResult,
+  type PospointPreSaleItem,
+  type PospointPreSaleParams,
   type PospointReceiptAnswer,
   type PospointRefundItem,
   type PospointRefundParams,
@@ -45,7 +56,13 @@ import {
   type PospointZReport,
 } from './pospoint-client'
 import type { FiscalReceiptInfo } from './types'
-import { getLastPospointDiagnosis } from './pospoint-probe'
+import {
+  AUTO_INPUT_SWITCH,
+  diagnosisTexts,
+  getLastPospointDiagnosis,
+  isPospointNewScheme,
+  setPospointNewScheme,
+} from './pospoint-probe'
 import {
   beginPospointWait,
   endPospointWait,
@@ -54,7 +71,9 @@ import {
   openPospointResolve,
   payCheckOfPospointSign,
   pospointSignOf,
+  postponePospointWait,
 } from './pospoint-autoinput'
+import { PAY_TOLERANCE_TIYIN, preReceiptSkus, readPreActual, type PreActual, type PreSent } from './pospoint-prereceipt'
 
 // ── Ошибки ────────────────────────────────────────────────────────────────
 
@@ -113,6 +132,8 @@ function isApplet4(): boolean | null {
 /** То, что нужно от строки подбора (MatchCandidate и HolisticLine подходят как есть). */
 export interface PospointLine {
   esfItem: {
+    id: number
+    server_item_id: number | null
     name: string
     class_code: string
     package_code: string | null
@@ -284,6 +305,26 @@ export function buildPospointSale(input: {
   return { params, requestJson, stored }
 }
 
+/** Та же продажа предчеком: у строк — наш артикул, печатает Pospoint сам. */
+function preSaleOf(built: PospointSaleBuild, lines: PospointLine[]): { params: PospointPreSaleParams; requestJson: string } {
+  const skus = preReceiptSkus(lines.map((l) => l.esfItem))
+  const { items, byCash, byCard, payCheckNumber, cardType } = built.params
+  const params: PospointPreSaleParams = {
+    payCheckNumber,
+    type: 'SALE',
+    items: items.map((it, i): PospointPreSaleItem => ({ sku: skus[i]!, ...it })),
+    byCash,
+    byCard,
+    ...(cardType ? { cardType } : {}),
+  }
+  return { params, requestJson: withMethod(built.requestJson, 'sendPreReceipt', params) }
+}
+
+/** request_json той же операции, но отправленной другим методом. */
+function withMethod(requestJson: string, method: string, params: object): string {
+  return JSON.stringify({ ...(JSON.parse(requestJson) as object), method, params })
+}
+
 /** «20260516095418» — как хранится fiscal_datetime у других бэкендов. */
 export function formatFiscalDateTime(d: Date): string {
   const p = (n: number) => String(n).padStart(2, '0')
@@ -297,8 +338,10 @@ export function mapPospointAnswer(a: PospointReceiptAnswer): FiscalReceiptInfo {
   return {
     TerminalID: a.fmNo ?? '',
     // Номер чека Pospoint — по нему же потом делается возврат. 0 — номера не
-    // знаем: чек «Автоввода», который кассир подтвердил сам.
-    ReceiptSeq: a.id > 0 ? String(a.id) : '',
+    // знаем: у предчека вместо него номер чека ФМ (по нему чек ищут на soliq.uz,
+    // а возвращают по нашему номеру документа), у чека, который кассир
+    // подтвердил сам, — пусто.
+    ReceiptSeq: a.id > 0 ? String(a.id) : a.preReceipt && a.fmReceiptSeq ? String(a.fmReceiptSeq) : '',
     DateTime: formatFiscalDateTime(a.time ? new Date(a.time) : new Date()),
     FiscalSign: a.fiscalSign ?? '',
     QRCodeURL: a.url ?? '',
@@ -321,9 +364,10 @@ export function fiscalFormatOf(requestJson: string): 'pospoint' | 'fiscaldrive' 
 }
 
 function parseStored(requestJson: string): {
+  method?: string
   payCheckNumber?: string
-  params?: PospointSaleParams
-  receipt?: { Items?: StoredReceiptItem[] }
+  params?: Omit<PospointSaleParams, 'items'> & { items?: Array<PospointSaleItem & { sku?: string }> }
+  receipt?: { ReceivedCash?: number; ReceivedCard?: number; Items?: StoredReceiptItem[] }
 } {
   try {
     return JSON.parse(requestJson) as ReturnType<typeof parseStored>
@@ -334,7 +378,9 @@ function parseStored(requestJson: string): {
 
 /** Чек печатает сам Pospoint («Автоввод»): нашу ленту не печатаем. */
 export function isPrintedByPospoint(requestJson: string): boolean {
-  return fiscalFormatOf(requestJson) === 'pospoint' && parseStored(requestJson).params?.print === true
+  if (fiscalFormatOf(requestJson) !== 'pospoint') return false
+  const { method, params } = parseStored(requestJson)
+  return method === 'sendPreReceipt' || method === 'sendRefundPreReceipt' || params?.print === true
 }
 
 /** Строки, которые реально ушли в ОФД, — из сохранённого request_json. */
@@ -349,6 +395,8 @@ interface UnitsCacheEntry {
   packages: Array<{ code: number; name: string }>
   /** Справочник не знает этот ИКПУ — повторяем не чаще раза в сутки. */
   miss?: boolean
+  /** Больше 0 — товар маркированный, без кода маркировки его не пробить. */
+  label?: number
 }
 interface UnitsCache {
   [mxik: string]: UnitsCacheEntry
@@ -375,12 +423,20 @@ async function loadUnitsCache(): Promise<UnitsCache> {
 export async function ensureUnits(
   client: PospointClient,
   mxiks: string[],
-  opts: { maxFetch?: number; timeoutMs?: number; stopOnOutage?: boolean } = {},
+  opts: {
+    maxFetch?: number
+    timeoutMs?: number
+    stopOnOutage?: boolean
+    /** Дотянуть и признак маркировки: в записях до 0.15 его нет. */
+    labels?: boolean
+    /** Перечитать, даже если запись свежая. */
+    force?: boolean
+  } = {},
 ): Promise<UnitsCache> {
   const cache = await loadUnitsCache()
   const now = Math.floor(Date.now() / 1000)
   const stale = (e: UnitsCacheEntry | undefined) =>
-    !e || now - e.at > (e.miss ? UNITS_MISS_TTL_SEC : UNITS_TTL_SEC)
+    !e || opts.force || now - e.at > (e.miss ? UNITS_MISS_TTL_SEC : UNITS_TTL_SEC) || (!!opts.labels && !e.miss && e.label === undefined)
   const missing = [...new Set(mxiks)].filter((m) => m && stale(cache[m]))
   let changed = false
   for (const mxik of missing.slice(0, opts.maxFetch ?? missing.length)) {
@@ -391,6 +447,7 @@ export async function ensureUnits(
         ? {
             at: now,
             packages: entry.packages.map((p) => ({ code: p.code, name: (p.nameRu ?? p.nameLat ?? p.nameUz ?? '').trim() })),
+            label: entry.label ?? 0,
           }
         : { at: now, packages: [], miss: true }
       changed = true
@@ -409,17 +466,30 @@ export async function ensureUnits(
  * Нет кода — берём из справочника («шт», если вариантов несколько). Совсем
  * ничего — код 0 и «шт»: такой чек ОФД примет, но без единицы измерения,
  * и бухгалтер правит его руками на soliq.uz — поэтому об этом пишем error.
+ *
+ * `strict` — для «Автоввода»: Pospoint сам сверяет единицу со справочником и чужую
+ * не примет (14825), поэтому вместо неё берём единицу из справочника.
  */
 export function pickUnit(
   cache: UnitsCache,
   mxik: string,
   packageCode: string | null,
+  strict = false,
 ): PospointUnit & { note?: string; bad?: boolean } {
   const packages = cache[mxik]?.packages ?? []
   const code = Number.parseInt((packageCode ?? '').trim(), 10)
   if (Number.isFinite(code) && code > 0) {
     const name = packages.find((p) => p.code === code)?.name
     if (name) return { packageCode: code, unit: name }
+    if (strict && packages.length) {
+      const u = packages.find((p) => p.name.toLowerCase() === 'шт') ?? packages[0]!
+      return {
+        packageCode: u.code,
+        unit: u.name || 'шт',
+        note: `код единицы ${code} не из справочника для этого ИКПУ — взят ${u.code}`,
+        bad: true,
+      }
+    }
     return packages.length
       ? { packageCode: code, unit: 'шт', note: `код единицы ${code} не из справочника для этого ИКПУ`, bad: true }
       : { packageCode: code, unit: 'шт', note: `нет названия единицы для кода ${code}` }
@@ -472,6 +542,7 @@ export async function getPospointClient(opts: { background?: boolean } = {}): Pr
 export async function detectPospointScheme(client: PospointClient): Promise<PospointScheme> {
   const saved = await getSetting(SettingKey.PospointScheme).catch(() => null)
   const seen = await client.detectScheme()
+  setPospointNewScheme((seen ?? saved) === 'auto')
   if (!seen) return saved === 'auto' ? 'auto' : 'old'
   if (seen !== saved) {
     await setSetting(SettingKey.PospointScheme, seen).catch(() => {})
@@ -524,8 +595,14 @@ export interface PendingAttempt {
    * резерву идемпотентен), а не спишет остатки второй раз.
    */
   reservations?: Array<{ reservation_id: string }>
-  /** Отправлен по схеме «Автоввод»: поиска по номеру нет, решает кассир. */
+  /** Отправлен по схеме «Автоввод»: старого поиска по номеру нет. */
   autoInput?: boolean
+  /** Отправлен предчеком (sendPreReceipt): его судьбу Pospoint скажет сам. */
+  pre?: boolean
+  /** Предчек оформлен: состав и оплата, как сделал кассир (см. keepIssued). */
+  actual?: PreActual
+  /** Что сказать кассиру о расхождении, когда чек сохранится. */
+  warning?: string
   /** Счётчики смены до отправки — по ним сверяем, оформлен ли чек. */
   before?: XSnap
   /**
@@ -656,15 +733,16 @@ export async function resolvePendingAttempt(
   const client = await getPospointClient()
   const pending = await getPendingAttempt(payCheckNumber)
   if (!pending || pending.kind !== kind) return { status: 'none' }
-  if (pending.answer) return { status: 'found', answer: pending.answer, pending }
-  const look = await lookupReceipt(client, payCheckNumber)
-  if (look.status === 'found') return { status: 'found', answer: look.receipt, pending }
+  const look = await findOutcome(client, payCheckNumber, pending)
+  if (look.status === 'found') return look
+  if (look.status === 'cleared') return { status: 'none' }
   if (look.status === 'unknown') {
     throw new PospointOutcomeUnknownError(
       'Прошлая попытка пробить этот документ осталась без ответа, а проверить её сейчас не удалось. Повторите позже — второй чек не пробьётся.',
     )
   }
-  if (look.status === 'unsupported' || pending.autoInput) {
+  if (look.status === 'waiting') throw stillInPospoint(payCheckNumber, kind)
+  if (look.status === 'manual') {
     throw new PospointOutcomeUnknownError(
       'Прошлый чек по этому документу отправлен в Pospoint, и неизвестно, оформлен ли он. Посмотрите в Pospoint и ответьте в окне «Оформлен ли чек?».',
       [],
@@ -687,6 +765,84 @@ export async function resolvePendingAttempt(
 
 type Operation = 'sale' | 'refund' | 'shift'
 
+/** Что стало с попыткой, исход которой был неизвестен. */
+export type AttemptOutcome =
+  /** Пробита: ответ и попытка — уже с тем, что оформил кассир. */
+  | { status: 'found'; answer: PospointReceiptAnswer; pending: PendingAttempt }
+  /** Старая схема: под этим номером чека нет. Был ли он подписан — см. fmMaySigned. */
+  | { status: 'absent' }
+  /** Предчек отклонён или его точно нет — запись из журнала снята. */
+  | { status: 'cleared' }
+  /** Предчек открыт в Pospoint: кассир его ещё не оформил. */
+  | { status: 'waiting' }
+  /** Pospoint сказать не может — посмотреть должен кассир. */
+  | { status: 'manual' }
+  /** Касса не ответила — проверим позже. */
+  | { status: 'unknown' }
+
+/**
+ * Узнать у Pospoint судьбу попытки. Для «Автоввода» — статусом предчека; для
+ * старой схемы — поиском чека по номеру.
+ */
+export async function findOutcome(
+  client: PospointClient,
+  payCheckNumber: string,
+  pending: PendingAttempt,
+  tries = 3,
+): Promise<AttemptOutcome> {
+  if (pending.answer) return { status: 'found', answer: pending.answer, pending }
+  if (pending.autoInput) {
+    const r = await checkPreReceipt(client, payCheckNumber, pending)
+    if (r.status !== 'unsupported') return r
+  }
+  const look = await lookupReceipt(client, payCheckNumber, tries)
+  if (look.status === 'found') return { status: 'found', answer: look.receipt, pending }
+  if (look.status === 'unknown') return { status: 'unknown' }
+  if (look.status === 'unsupported') {
+    if (pending.autoInput) return { status: 'manual' }
+    // Чек ушёл, когда схему узнать не вышло, а она уже новая: он мог стать предчеком.
+    const r = await checkPreReceipt(client, payCheckNumber, pending)
+    return r.status === 'unsupported' ? { status: 'manual' } : r
+  }
+  // Ушёл по схеме «Автоввод», а Pospoint откатили: «не найден» ничего не доказывает.
+  return { status: pending.autoInput ? 'manual' : 'absent' }
+}
+
+/** Судьба предчека по словам Pospoint; оформлен — состав и оплата уже в журнале. */
+async function checkPreReceipt(
+  client: PospointClient,
+  payCheckNumber: string,
+  pending: PendingAttempt,
+): Promise<Exclude<AttemptOutcome, { status: 'absent' }> | { status: 'unsupported' }> {
+  const st = await preReceiptState(client, payCheckNumber)
+  switch (st.kind) {
+    case 'issued': {
+      const op = pending.kind
+      const r = await keepIssued({ client, op, payCheckNumber, attempt: pending, result: st.result, time: pending.at })
+      return { status: 'found', answer: r.answer, pending: r.attempt }
+    }
+    case 'waiting':
+    case 'unsupported':
+    case 'unknown':
+      return { status: st.kind }
+    case 'rejected':
+      await clearPendingAttempt(payCheckNumber)
+      return { status: 'cleared' }
+    case 'absent': {
+      // «Нет такого предчека» — ещё не «не пробит»: при входе по паролю Pospoint
+      // стирает старые чеки. Не пробит — если и в смене ничего не прибавилось.
+      if (pending.pre && !pending.fmMaySigned) {
+        const { delta } = await pospointEvidence(client, pending)
+        if (delta?.count === 0) {
+          await clearPendingAttempt(payCheckNumber)
+          return { status: 'cleared' }
+        }
+      }
+      return { status: 'manual' }
+    }
+  }
+}
+
 /**
  * Пробит ли чек под этим номером. 'unknown' — касса не ответила на поиск,
  * 'unsupported' — поиска больше нет (схема «Автоввод»).
@@ -694,13 +850,14 @@ type Operation = 'sale' | 'refund' | 'shift'
 async function lookupReceipt(
   client: PospointClient,
   payCheckNumber: string,
+  tries = 3,
 ): Promise<
   | { status: 'found'; receipt: PospointReceiptAnswer }
   | { status: 'absent' }
   | { status: 'unknown' }
   | { status: 'unsupported' }
 > {
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < tries; attempt++) {
     try {
       const r = await client.getReceiptByPayCheckNumber(payCheckNumber)
       return r ? { status: 'found', receipt: r } : { status: 'absent' }
@@ -708,7 +865,7 @@ async function lookupReceipt(
       // Чек есть, но без признака — сохранить нельзя, это тоже «не знаем».
       if (e instanceof PospointBadResponseError) return { status: 'unknown' }
       if (isPospointMethodGone(e)) return { status: 'unsupported' }
-      if (attempt < 2) await new Promise((res) => setTimeout(res, 1000 * (attempt * 2 + 1)))
+      if (attempt < tries - 1) await new Promise((res) => setTimeout(res, 1000 * (attempt * 2 + 1)))
     }
   }
   return { status: 'unknown' }
@@ -1029,6 +1186,17 @@ function askCashier(payCheckNumber: string, e: unknown, op: 'sale' | 'refund', f
   )
 }
 
+/** Предчек остался в Pospoint: кассир оформит его там или отклонит. */
+function stillInPospoint(payCheckNumber: string, op: 'sale' | 'refund'): PospointOutcomeUnknownError {
+  const what = op === 'sale' ? 'Чек' : 'Возврат'
+  return new PospointOutcomeUnknownError(
+    `${what} ещё не оформлен: он ждёт в Pospoint, в разделе «Предчеки». Оформите его там или отклоните — программа узнает об этом сама.`,
+    [],
+    false,
+    payCheckNumber,
+  )
+}
+
 /**
  * Быстрее кассир чек не оформит. Отказ за это время — Pospoint отверг сам
  * запрос; тот же код позже мог прийти уже по открытому предчеку, который
@@ -1042,9 +1210,324 @@ const REJECT_AT_ONCE_MS = 5_000
  */
 function isRejectCode(e: PospointError, op: 'sale' | 'refund'): boolean {
   if (isFmAbsent(e)) return true
-  const known = [-32600, -32602, -32700, -10, -12, -14, -555, 36909, ...(op === 'refund' ? [36872] : [])]
+  const known = [-32600, -32602, -32700, -10, -12, -14, -555, 36909, 14825, 14826, ...(op === 'refund' ? [36872, 14829] : [])]
   return e.codes.every((c) => known.includes(c) || (c >= 14800 && c <= 14823))
 }
+
+// ── «Автоввод»: предчек ───────────────────────────────────────────────────
+
+type PreState =
+  | { kind: 'issued'; result: PospointPreResult }
+  | { kind: 'waiting' }
+  | { kind: 'rejected' }
+  | { kind: 'absent' }
+  /** Pospoint не знает предчеков: старая версия или переходный режим. */
+  | { kind: 'unsupported' }
+  | { kind: 'unknown'; error: unknown }
+
+async function preReceiptState(client: PospointClient, payCheckNumber: string): Promise<PreState> {
+  try {
+    return preStateOf(await client.getPreReceiptStatus(payCheckNumber))
+  } catch (e) {
+    const kind = preReceiptStateOf(e)
+    if (kind) return { kind }
+    return isPospointMethodGone(e) ? { kind: 'unsupported' } : { kind: 'unknown', error: e }
+  }
+}
+
+function preStateOf(result: PospointPreResult): PreState {
+  if (result.status === 'ISSUED') return { kind: 'issued', result }
+  return { kind: result.status === 'WAITING' ? 'waiting' : 'rejected' }
+}
+
+/** Понятный отказ на чек, и тем же кодом Pospoint ответил на вопрос о нём. */
+function sameRefusal(sent: unknown, asked: unknown, op: 'sale' | 'refund'): boolean {
+  return (
+    sent instanceof PospointError &&
+    asked instanceof PospointError &&
+    isRejectCode(sent, op) &&
+    asked.codes.some((c) => sent.codes.includes(c))
+  )
+}
+
+/** Пауза, которую прерывает «Не ждать». */
+function sleepUnlessStopped(ms: number, signal: AbortSignal | null): Promise<void> {
+  return new Promise((res) => {
+    if (signal?.aborted) return res()
+    const t = setTimeout(res, ms)
+    signal?.addEventListener('abort', () => {
+      clearTimeout(t)
+      res()
+    })
+  })
+}
+
+/**
+ * Открыть предчек и дождаться, пока кассир его оформит.
+ *
+ * Pospoint держит запрос, пока кассир работает с чеком; без его действий через
+ * 90 секунд отвечает «ждёт» — дальше спрашиваем статус. Любой сбой тоже решает
+ * статус: предчека нет — чек не пробит, оформлен — сохраняем, ждёт — ждём и мы.
+ * «Не пробит» говорим, только когда это сказал Pospoint или запрос не ушёл.
+ */
+async function registerPreReceipt(input: {
+  client: PospointClient
+  op: 'sale' | 'refund'
+  payCheckNumber: string
+  attempt: PendingAttempt
+  send: (wait: PospointWaitOptions) => Promise<PospointPreResult>
+}): Promise<PospointPreResult> {
+  const { client, op, payCheckNumber, attempt } = input
+  const totals = attemptTotals(attempt.requestJson)
+  let signal: AbortSignal | null = null
+  const startedAt = Date.now()
+  try {
+    let error: unknown = null
+    // Pospoint сразу после отказа сказал, что предчека нет: кассир его не видел.
+    let neverOpened = false
+    let state: PreState
+    try {
+      state = preStateOf(
+        await input.send({
+          onSend: () => (signal = beginPospointWait({ kind: op, payCheckNumber, ...totals, since: Date.now() })),
+        }),
+      )
+    } catch (e) {
+      // Запрос не ушёл или метода нет — предчека точно нет.
+      if (e instanceof PospointUnavailableError || isPospointMethodGone(e)) throw e
+      error = e
+      const kind = preReceiptStateOf(e)
+      state = kind && kind !== 'absent' ? { kind } : await preReceiptState(client, payCheckNumber)
+      if ((state.kind === 'absent' || state.kind === 'rejected') && !(e instanceof PospointError)) {
+        // Ответа не было: запрос мог ещё обрабатываться (а «отклонён» — остаться
+        // от прошлой попытки) — смотрим второй раз.
+        await sleepUnlessStopped(3_000, null)
+        state = await preReceiptState(client, payCheckNumber)
+      }
+      // На статус Pospoint отвечает тем же отказом (неверный ключ, выключенный
+      // режим) — он не принял ни то, ни другое, предчека нет.
+      if (state.kind === 'unknown' && sameRefusal(e, state.error, op)) state = { kind: 'absent' }
+      neverOpened = state.kind === 'absent'
+    }
+
+    while (state.kind === 'waiting' || state.kind === 'unknown') {
+      const stop = signal as AbortSignal | null
+      if (stop?.aborted || Date.now() - startedAt > POSPOINT_CASHIER_TIMEOUT_MS) {
+        throw state.kind === 'waiting' ? stillInPospoint(payCheckNumber, op) : askCashier(payCheckNumber, error, op)
+      }
+      if (state.kind === 'waiting') postponePospointWait()
+      await sleepUnlessStopped(POSPOINT_PRE_POLL_MS, stop)
+      state = await preReceiptState(client, payCheckNumber)
+    }
+
+    if (state.kind === 'issued') return state.result
+    if (state.kind === 'rejected') {
+      throw new PospointUserError(
+        op === 'sale'
+          ? 'Чек отклонён в Pospoint — он не пробит. Если покупка в силе, нажмите ещё раз.'
+          : 'Возврат отклонён в Pospoint — он не оформлен. Если нужен, оформите ещё раз.',
+        [14828],
+      )
+    }
+    // Pospoint сказал «уже оформлен», а предчека не находит; перестал понимать
+    // предчеки посреди чека; понятного отказа не было, а отчёт смены не подтверждает,
+    // что чеков не прибавилось (вход по паролю стирает базу Pospoint), — решает кассир.
+    const claimed = error instanceof PospointError && error.has(14824)
+    if (claimed || state.kind === 'unsupported') throw askCashier(payCheckNumber, error, op, claimed)
+    // Код отказа верен, только пока предчек не открывался: потом кассир мог
+    // поправить чек и оплатить его.
+    const refused = neverOpened && error instanceof PospointError && isRejectCode(error, op)
+    if (!refused && xMoved(attempt.before ?? null, await xSnapshot(client), op) !== false) {
+      throw askCashier(payCheckNumber, error, op)
+    }
+    throw toUserError(error, op)
+  } finally {
+    endPospointWait()
+  }
+}
+
+/** Отправленные строки: суммы — из нашего вида чека, артикул — из запроса. */
+function sentOf(requestJson: string): PreSent {
+  const rj = parseStored(requestJson)
+  return {
+    cash: rj.receipt?.ReceivedCash ?? 0,
+    card: rj.receipt?.ReceivedCard ?? 0,
+    items: (rj.receipt?.Items ?? []).map((i, n) => {
+      const sku = rj.params?.items?.[n]?.sku
+      return { name: i.Name, amount: i.Amount, gross: i.Price, discount: i.Discount ?? 0, ...(sku ? { sku } : {}) }
+    }),
+  }
+}
+
+/** request_json с тем, что реально ушло в ОФД; что отправляли — остаётся в `pospoint`. */
+function requestAsIssued(requestJson: string, actual: PreActual | undefined, result: PospointPreResult): string {
+  const rj = parseStored(requestJson)
+  // Ответ прочитать не вышло: чек — как отправляли, ответ — рядом, для сверки.
+  if (!actual) return JSON.stringify({ ...rj, pospoint: { unread: result } })
+  const was = rj.receipt?.Items ?? []
+  const sent = rj.params?.items ?? []
+  const Items = actual.itemsChanged
+    ? actual.lines.map((l): StoredReceiptItem => {
+        const base = was[l.index]
+        const money = { Amount: l.amount, Price: l.gross, Discount: l.discount }
+        return base
+          ? { ...base, ...money, VAT: vatIncluded(l.gross - l.discount, base.VATPercent) }
+          : { Name: l.name, SPIC: '', ...money, VAT: 0, VATPercent: 0, Barcode: '0', PackageCode: '', OwnerType: 0 }
+      })
+    : was
+  const items = actual.lines.map((l) => ({
+    ...(sent[l.index] ?? { name: l.name, ...(l.sku ? { sku: l.sku } : {}) }),
+    amount: l.amount / 1000,
+    price: Math.round((l.gross * 1000) / l.amount) / 100,
+    discount: l.discount / 100,
+  }))
+  return JSON.stringify({
+    ...rj,
+    ...(actual.itemsChanged ? { params: { ...rj.params, items } } : {}),
+    receipt: { ...rj.receipt, ReceivedCash: actual.cash, ReceivedCard: actual.card, Items },
+    pospoint: {
+      changed: !!result.changed,
+      total: result.total,
+      payments: result.payments,
+      ...(actual.itemsChanged ? { sent: { items: sent, ReceivedCash: rj.receipt?.ReceivedCash, ReceivedCard: rj.receipt?.ReceivedCard } } : {}),
+    },
+  })
+}
+
+/** Чем оформленное расходится с отправленным — кассиру. Смена оплаты не в счёт. */
+function issuedWarning(op: 'sale' | 'refund', actual: PreActual | undefined, sent: PreSent): string | undefined {
+  const what = op === 'sale' ? 'чек' : 'возврат'
+  if (!actual || actual.unread) {
+    return `Pospoint оформил ${what}, но не сказал, что в нём изменено. Сохранено то, что отправляла касса. Сверьте с Pospoint и сообщите администратору.`
+  }
+  if (actual.itemsChanged) {
+    return `В Pospoint ${what} изменили: товары, количество или цена не те, что отправляла касса. Сохранено так, как оформлено. Сообщите администратору.`
+  }
+  if (actual.debt > 0) {
+    return `В Pospoint часть суммы оформлена в долг: ${(actual.debt / 100).toLocaleString('ru-RU')} сум. Сообщите администратору.`
+  }
+  if (actual.payMismatch) {
+    return `В Pospoint оплата не сходится с суммой: ${what} на ${(actual.total / 100).toLocaleString('ru-RU')} сум. Сверьте наличные и карту в Pospoint и сообщите администратору.`
+  }
+  if (actual.incomplete && Math.abs(actual.total - sent.cash - sent.card) > PAY_TOLERANCE_TIYIN) {
+    return `В Pospoint сумма получилась другая: ${(actual.total / 100).toLocaleString('ru-RU')} вместо ${((sent.cash + sent.card) / 100).toLocaleString('ru-RU')} сум. Сообщите администратору.`
+  }
+  return undefined
+}
+
+/**
+ * Предчек оформлен: записать в журнал ответ и то, что оформил кассир, — сразу,
+ * до всего остального. Дальше чек сохраняется отсюда, даже если программу закроют.
+ */
+async function keepIssued(input: {
+  client: PospointClient
+  op: 'sale' | 'refund'
+  payCheckNumber: string
+  attempt: PendingAttempt
+  result: PospointPreResult
+  /** Когда оформлен (epoch ms): Pospoint времени не присылает. */
+  time: number
+}): Promise<{ attempt: PendingAttempt; answer: PospointReceiptAnswer; paid?: { cash: number; card: number }; warning?: string }> {
+  const { client, op, payCheckNumber, attempt, result } = input
+  const source = op === 'sale' ? 'fiscalize' : 'refund'
+  const what = op === 'sale' ? 'чек' : 'возврат'
+  const sent = sentOf(attempt.requestJson)
+  // Чек уже в ОФД: что бы ни случилось с разбором ответа, он должен сохраниться.
+  let actual: PreActual | undefined
+  let requestJson: string
+  try {
+    // Возврат части строки Pospoint считает сам — на округлении скидки расходимся на тийины.
+    actual = readPreActual(sent, result, op === 'sale' ? 1 : 100)
+    requestJson = requestAsIssued(attempt.requestJson, actual, result)
+  } catch (pe) {
+    actual = undefined
+    requestJson = requestAsIssued(attempt.requestJson, undefined, result)
+    await log.error(source, `🚨 Pospoint: ${what} ${payCheckNumber} оформлен, но ответ прочитать не удалось — сохраняю, как отправляли`, {
+      error: pe instanceof Error ? pe.message : String(pe),
+      result,
+    })
+  }
+  const warning = issuedWarning(op, actual, sent)
+  let answer: PospointReceiptAnswer = {
+    id: 0,
+    time: input.time,
+    fiscalSign: pospointSignOf(payCheckNumber),
+    ...(attempt.pre ? { preReceipt: true } : {}),
+  }
+  const done: PendingAttempt = {
+    ...attempt,
+    requestJson,
+    ...(actual ? { actual } : {}),
+    ...(warning ? { warning } : {}),
+  }
+  const keep = () =>
+    updatePendingAttempt(payCheckNumber, { ...done, answer }).catch((je) =>
+      log.error(source, `Pospoint: ${what} оформлен, но в журнал попыток не записан`, {
+        payCheckNumber,
+        error: je instanceof Error ? je.message : String(je),
+      }),
+    )
+  await keep()
+
+  // Номера ФМ и чека в ответе нет — берём из отчёта смены, если чек там один.
+  const { delta, after } = await pospointEvidence(client, attempt)
+  if (after && after !== 'closed') {
+    answer = {
+      ...answer,
+      ...(after.terminalId ? { fmNo: after.terminalId } : {}),
+      ...(isLastInShift(attempt, delta, after) && after.lastReceiptSeq ? { fmReceiptSeq: after.lastReceiptSeq } : {}),
+    }
+    await keep()
+  }
+  const paid =
+    actual && (Math.abs(actual.cash - sent.cash) > 1 || Math.abs(actual.card - sent.card) > 1)
+      ? { cash: actual.cash, card: actual.card }
+      : undefined
+  if (warning) {
+    await log.error(source, `🚨 Pospoint: ${what} ${payCheckNumber} оформлен не так, как отправляла касса`, { sent, actual: result })
+  } else if (paid) {
+    await log.warn(source, `Pospoint: в ${op === 'sale' ? 'чеке' : 'возврате'} ${payCheckNumber} кассир поменял оплату — сохраняю, как оплачено`, {
+      sent: { cash: sent.cash, card: sent.card },
+      actual: paid,
+    })
+  }
+  return { attempt: { ...done, answer }, answer, ...(paid ? { paid } : {}), ...(warning ? { warning } : {}) }
+}
+
+/**
+ * Отправить чек по схеме «Автоввод». Сначала предчеком; не знает Pospoint такого
+ * метода (переходный режим) — старым: предчек он откроет сам, но о судьбе чека
+ * тогда скажет только ответ.
+ */
+async function sendByCashier(input: {
+  client: PospointClient
+  op: 'sale' | 'refund'
+  payCheckNumber: string
+  attempt: PendingAttempt
+  sendPre: (wait: PospointWaitOptions) => Promise<PospointPreResult>
+  sendOld: () => { requestJson: string; send: (wait: PospointWaitOptions) => Promise<PospointReceiptAnswer> }
+}): Promise<{
+  attempt: PendingAttempt
+  answer: PospointReceiptAnswer
+  paid?: { cash: number; card: number }
+  warning?: string
+}> {
+  const { client, op, payCheckNumber, attempt } = input
+  let result: PospointPreResult
+  try {
+    result = await registerPreReceipt({ client, op, payCheckNumber, attempt, send: input.sendPre })
+  } catch (e) {
+    if (!isPospointMethodGone(e)) throw e instanceof PospointUnavailableError ? toUserError(e, op) : e
+    const old = input.sendOld()
+    const again: PendingAttempt = { ...attempt, requestJson: old.requestJson }
+    delete again.pre
+    await setPendingAttempt(payCheckNumber, again)
+    return registerByCashier({ client, op, payCheckNumber, attempt: again, send: old.send })
+  }
+  return keepIssued({ client, op, payCheckNumber, attempt, result, time: Date.now() })
+}
+
+// ── «Автоввод» старыми методами ───────────────────────────────────────────
 
 export interface ShiftDelta {
   /** Сколько чеков (или возвратов) прибавилось в смене. */
@@ -1089,6 +1572,15 @@ export async function pospointEvidence(
 }
 
 /**
+ * Последний чек смены — наш: с отправки прибавился он один, считая и продажи, и
+ * возвраты. Иначе номер последнего чека — чужой.
+ */
+function isLastInShift(pending: PendingAttempt, delta: ShiftDelta | null, after: XSnap): boolean {
+  if (delta?.count !== 1) return false
+  return shiftDelta(pending.before, after, pending.kind === 'sale' ? 'refund' : 'sale', pending.at)?.count === 0
+}
+
+/**
  * Дополнить попытку «Автоввода» тем, что вышло на деле. Ответ Pospoint не
  * говорит, что кассир поменял в чеке, но X-отчёт показывает, на сколько выросла
  * смена. Прибавился ровно один чек:
@@ -1106,7 +1598,7 @@ export function withShiftResult(
   const full: PospointReceiptAnswer = {
     ...answer,
     fmNo: answer.fmNo || x?.terminalId,
-    ...(delta?.count === 1 && x?.lastReceiptSeq ? { fmReceiptSeq: x.lastReceiptSeq } : {}),
+    ...(isLastInShift(attempt, delta, after) && x?.lastReceiptSeq ? { fmReceiptSeq: x.lastReceiptSeq } : {}),
   }
   const done: PendingAttempt = { ...attempt, answer: full }
   if (delta?.count !== 1) return { attempt: done }
@@ -1255,6 +1747,10 @@ export function toUserError(e: unknown, op: Operation): Error {
     if (d && d.kind !== 'unknown') {
       return new PospointUserError(`${d.title}. ${d.action} Чек не пробит — затем нажмите ещё раз.`)
     }
+    if (isPospointNewScheme()) {
+      const t = diagnosisTexts('unknown')
+      return new PospointUserError(`${t.title}. ${t.action} Чек не пробит — затем нажмите ещё раз.`)
+    }
     return new PospointUserError(
       'Программа Pospoint не отвечает. Откройте Pospoint, войдите и включите «Режим интеграции» (значок вверху экрана) и «Использовать локальный адрес». Если они уже включены — выключите и включите «Режим интеграции» снова. Чек не пробит, затем повторите.',
     )
@@ -1275,7 +1771,7 @@ export function toUserError(e: unknown, op: Operation): Error {
     return msg(
       op === 'shift'
         ? 'Эта версия Pospoint больше не умеет выполнять такую команду из нашей программы. Сделайте это в самом Pospoint и сообщите администратору.'
-        : `Pospoint перешёл на новую схему и не принимает ${op === 'sale' ? 'чеки' : 'возвраты'} из нашей программы. ${op === 'sale' ? 'Чек не пробит: пробейте его' : 'Возврат не оформлен: оформите его'} прямо в Pospoint и сообщите администратору.`,
+        : `Pospoint не принимает ${op === 'sale' ? 'чеки' : 'возвраты'} из нашей программы, ${op === 'sale' ? 'чек не пробит' : 'возврат не оформлен'}. Проверьте, что в Pospoint включён ${AUTO_INPUT_SWITCH}, и нажмите ещё раз. Не помогло — сообщите администратору.`,
     )
   }
   if (e.has(14800)) return msg('Pospoint не принял ключ кассы. Проверьте ключ: Настройки → Pospoint.')
@@ -1287,7 +1783,17 @@ export function toUserError(e: unknown, op: Operation): Error {
       'Pospoint отклонил чек: ограничение оплаты наличными (УП-246) или ошибка проверки маркировки. Попробуйте оплату картой; если не помогает — сообщите администратору.',
     )
   }
-  if (e.has(14823)) return msg('Налоговая отклонила код маркировки товара в чеке. Сообщите администратору.')
+  if (e.has(14823, 14826)) {
+    return msg(
+      'В чеке есть товар с обязательной маркировкой, а её код не указан или не принят. Уберите этот товар из чека или продайте его прямо в Pospoint, отсканировав код.',
+    )
+  }
+  if (e.has(14825)) {
+    const said = e.errors.map((x) => x.message).filter(Boolean).join('; ')
+    return msg(
+      `Pospoint не принял ИКПУ или единицу измерения товара${said ? `: ${said}` : ''}. Чек не пробит. Нажмите ещё раз; если повторится — уберите этот товар из чека и сообщите администратору.`,
+    )
+  }
   if (e.has(14807)) {
     return msg(
       op === 'refund'
@@ -1308,7 +1814,8 @@ export function toUserError(e: unknown, op: Operation): Error {
     return msg('Смена переполнена. Закройте смену в разделе «Смена» и пробейте чек снова.')
   }
   if (op === 'refund') {
-    if (e.has(36872)) {
+    // 14829 — то же самое в ответе на предчек возврата.
+    if (e.has(36872, 14829)) {
       return msg(
         'Pospoint не нашёл чек продажи у себя. Вернуть можно только на кассе, где пробита продажа; после входа в Pospoint по логину или смены организации он стирает уже отправленные чеки — тогда вернуть через Pospoint нельзя.',
       )
@@ -1342,7 +1849,11 @@ export function toUserError(e: unknown, op: Operation): Error {
 async function settleFailedAttempt(payCheckNumber: string, attempt: PendingAttempt, e: unknown): Promise<void> {
   try {
     if (e instanceof PospointOutcomeUnknownError) {
-      await setPendingAttempt(payCheckNumber, { ...attempt, ...(e.fmMaySigned ? { fmMaySigned: true } : {}) })
+      // Запись уже в журнале — и, возможно, с другим методом (см. sendByCashier).
+      await updatePendingAttempt(payCheckNumber, {
+        before: attempt.before,
+        ...(e.fmMaySigned ? { fmMaySigned: true } : {}),
+      })
     } else {
       await clearPendingAttempt(payCheckNumber)
     }
@@ -1382,6 +1893,8 @@ export async function fiscalizePospoint(input: {
   paid?: { cash: number; card: number }
   /** «Автоввод»: что сказать кассиру о расхождении. */
   warning?: string
+  /** «Автоввод»: состав чека, как его оформил кассир. */
+  actual?: PreActual
 }> {
   const client = await getPospointClient()
   const auto = (input.scheme ?? (await detectPospointScheme(client))) === 'auto'
@@ -1394,13 +1907,13 @@ export async function fiscalizePospoint(input: {
   const built = buildPospointSale({
     ...input,
     unitOf: (l) => {
-      const u = pickUnit(cache, l.esfItem.class_code, l.esfItem.package_code)
+      const u = pickUnit(cache, l.esfItem.class_code, l.esfItem.package_code, auto)
       if (u.note) notes.push(`${l.esfItem.name}: ${u.note}`)
       if (u.bad) problems.push({ name: l.esfItem.name, mxik: l.esfItem.class_code, note: u.note ?? '' })
       return u
     },
   })
-  const sale = auto ? printedByPospoint(built) : built
+  const pre = auto ? preSaleOf(built, input.lines) : null
   if (notes.length) await log.warn('fiscalize', 'Pospoint: единица измерения подобрана не из прихода', { notes })
   if (problems.length) await reportUnitProblems(problems)
 
@@ -1409,10 +1922,10 @@ export async function fiscalizePospoint(input: {
   let attempt: PendingAttempt = {
     kind: 'sale',
     inputFp: input.inputFp,
-    requestJson: sale.requestJson,
+    requestJson: pre?.requestJson ?? built.requestJson,
     snapshot: input.snapshot,
     at: Date.now(),
-    ...(auto ? { autoInput: true } : {}),
+    ...(auto ? { autoInput: true, pre: true } : {}),
   }
   await setPendingAttempt(input.payCheckNumber, attempt)
 
@@ -1422,40 +1935,47 @@ export async function fiscalizePospoint(input: {
     attempt = { ...attempt, before }
     // По этим счётчикам потом сверяем, оформлен ли чек, если ответа не будет.
     await updatePendingAttempt(input.payCheckNumber, { before }).catch(() => {})
-    if (auto) {
+    if (pre) {
       await log.info('fiscalize', 'Отправляю чек в Pospoint по схеме «Автоввод» — жду, пока кассир его оформит', {
         url: client.baseUrl,
         payCheckNumber: input.payCheckNumber,
-        params: sale.params,
+        params: pre.params,
       })
-      const r = await registerByCashier({
+      const r = await sendByCashier({
         client,
         op: 'sale',
         payCheckNumber: input.payCheckNumber,
         attempt,
-        send: (wait) => client.registerSaleFull(sale.params, wait),
+        sendPre: (wait) => client.sendPreReceipt(pre.params, wait),
+        sendOld: () => {
+          const old = printedByPospoint(built)
+          return { requestJson: old.requestJson, send: (wait) => client.registerSaleFull(old.params, wait) }
+        },
+      }).catch(async (e) => {
+        throw await afterCatalogReject(client, e, input.lines)
       })
       await log.info('fiscalize', 'Pospoint: кассир оформил чек', { answer: r.answer })
       await markPospointFmHandedOver()
       return {
         fiscal: mapPospointAnswer(r.answer),
         requestJson: r.attempt.requestJson,
-        stored: sale.stored,
+        stored: storedItemsOf(r.attempt.requestJson),
         recovered: false,
         ...(r.paid ? { paid: r.paid } : {}),
         ...(r.warning ? { warning: r.warning } : {}),
+        ...(r.attempt.actual ? { actual: r.attempt.actual } : {}),
       }
     }
     await log.info('fiscalize', 'Отправляю registerSaleFull в Pospoint', {
       url: client.baseUrl,
       payCheckNumber: input.payCheckNumber,
-      params: sale.params,
+      params: built.params,
     })
     result = await sendWithRecovery(
       client,
       'sale',
       input.payCheckNumber,
-      () => client.registerSaleFull(sale.params),
+      () => client.registerSaleFull(built.params),
       { before },
     )
   } catch (e) {
@@ -1470,7 +1990,7 @@ export async function fiscalizePospoint(input: {
     return {
       fiscal: mapPospointAnswer(r.answer),
       requestJson: r.attempt.requestJson,
-      stored: sale.stored,
+      stored: built.stored,
       recovered: false,
       ...(r.paid ? { paid: r.paid } : {}),
       ...(r.warning ? { warning: r.warning } : {}),
@@ -1478,10 +1998,30 @@ export async function fiscalizePospoint(input: {
   }
   return {
     fiscal: mapPospointAnswer(result.answer),
-    requestJson: sale.requestJson,
-    stored: sale.stored,
+    requestJson: built.requestJson,
+    stored: built.stored,
     recovered: result.recovered,
   }
+}
+
+/**
+ * Pospoint отверг чек по справочнику. Единица или ИКПУ (14825) — перечитываем
+ * справочник, чтобы повтор ушёл с верной единицей. Маркировка (14823, 14826) —
+ * называем товар: на глаз кассир его не узнает.
+ */
+async function afterCatalogReject(client: PospointClient, e: unknown, lines: PospointLine[]): Promise<unknown> {
+  // «Исход неизвестен» несёт те же коды, но чек мог быть оформлен — не трогаем.
+  if (!(e instanceof PospointUserError) || e instanceof PospointOutcomeUnknownError) return e
+  const unit = e.codes.includes(14825)
+  if (!unit && !e.codes.some((c) => c === 14823 || c === 14826)) return e
+  const cache = await ensureUnits(
+    client,
+    lines.map((l) => l.esfItem.class_code),
+    { timeoutMs: 8_000, stopOnOutage: true, labels: true, force: unit },
+  )
+  if (unit) return e
+  const names = lines.filter((l) => (cache[l.esfItem.class_code]?.label ?? 0) > 0).map((l) => `«${l.esfItem.name}»`)
+  return names.length ? new PospointUserError(`${e.message} Похоже, это ${names.join(', ')}.`, e.codes) : e
 }
 
 // ── Возврат ───────────────────────────────────────────────────────────────
@@ -1516,11 +2056,19 @@ export interface PospointRefundBuild {
   refundCard: number
   /** Строки, которые касса не сможет однозначно найти в чеке продажи. */
   ambiguous: string[]
+  /** Номера чека продажи в Pospoint нет — вернуть можно только предчеком. */
+  saleIdUnknown: boolean
+  /** Тот же возврат предчеком («Автоввод»). */
+  pre: { params: PospointPreRefundParams; requestJson: string }
 }
 
 export function buildPospointRefund(input: {
   originalRequestJson: string
   originalReceiptSeq: string
+  /** Признак продажи: у чека «Автоввода» здесь наш номер документа. */
+  originalFiscalSign?: string
+  /** Возвращаем весь чек: предчеку строки не нужны — Pospoint возьмёт все. */
+  full?: boolean
   lines: RefundLine[]
   /** Номер строки продажи для каждой строки возврата. */
   originalIndexes: number[]
@@ -1532,17 +2080,17 @@ export function buildPospointRefund(input: {
   now?: Date
 }): PospointRefundBuild {
   const idRefundReceipt = Number.parseInt(input.originalReceiptSeq, 10)
-  if (fiscalFormatOf(input.originalRequestJson) === 'pospoint' && !Number.isFinite(idRefundReceipt)) {
-    throw new PospointUserError(
-      'Номер этого чека в Pospoint нам неизвестен — вернуть его из нашей программы нельзя. Оформите возврат прямо в Pospoint и сообщите администратору.',
-    )
-  }
   if (fiscalFormatOf(input.originalRequestJson) !== 'pospoint') {
     throw new PospointUserError(
       'Этот чек пробит не через Pospoint — вернуть его через Pospoint нельзя: возврат проходит там, где была продажа.',
     )
   }
-  const saleItems = parseStored(input.originalRequestJson).params?.items ?? []
+  const sale = parseStored(input.originalRequestJson)
+  const saleItems = sale.params?.items ?? []
+  const ownSign = isPospointSign(input.originalFiscalSign)
+  // У предчека вместо номера чека Pospoint записан номер чека ФМ — это не он.
+  const saleIdUnknown = !Number.isFinite(idRefundReceipt) || sale.method === 'sendPreReceipt'
+  if (saleIdUnknown && !ownSign) throw new PospointUserError(SALE_ID_UNKNOWN)
   const payCheckNumber = pospointRefundPayCheck(input.originalRequestJson, input.originalReceiptSeq, input.refundIndex)
   const count = <K extends 'mxik' | 'barcode' | 'name'>(k: K, v: string | undefined) =>
     v ? saleItems.filter((s) => s[k] === v).length : 0
@@ -1629,8 +2177,34 @@ export function buildPospointRefund(input: {
       })),
     },
   })
-  return { params, requestJson, refundCash, refundCard, ambiguous }
+  // Предчек: сумму Pospoint считает сам, а как вернуть деньги, выбирает кассир —
+  // оплату не шлём, иначе тийины округления дали бы отказ 14807. По id чека
+  // старой схемы строки шлём всегда: после входа по паролю номера могли начаться
+  // заново, и чужой чек Pospoint тогда отвергнет (нет такой строки), а не вернёт.
+  // Название рядом с ИКПУ обязательно: по документации предчеков, если ИКПУ в
+  // продаже повторяется, Pospoint берёт строку с этим названием.
+  const preParams: PospointPreRefundParams = {
+    payCheckNumber,
+    ...(ownSign ? { salePayCheckNumber: payCheckOfPospointSign(input.originalFiscalSign!) } : { saleId: idRefundReceipt }),
+    ...(input.full && ownSign
+      ? {}
+      : {
+          items: input.lines.map((l, i): PospointPreRefundItem => {
+            const amount = l.Amount / 1000
+            const si = saleItems[input.originalIndexes[i] ?? -1]
+            if (si?.sku) return { sku: si.sku, amount }
+            const barcode = si ? si.barcode : barcodeOf(l.Barcode)
+            const mxik = si ? si.mxik : l.spic
+            return { ...(mxik ? { mxik } : {}), ...(barcode ? { barcode } : {}), name: si?.name ?? l.Name, amount }
+          }),
+        }),
+  }
+  const pre = { params: preParams, requestJson: withMethod(requestJson, 'sendRefundPreReceipt', preParams) }
+  return { params, requestJson, refundCash, refundCard, ambiguous, saleIdUnknown, pre }
 }
+
+const SALE_ID_UNKNOWN =
+  'Номер этого чека в Pospoint нам неизвестен — вернуть его из нашей программы нельзя. Оформите возврат прямо в Pospoint и сообщите администратору.'
 
 /**
  * Pospoint стирает отправленные чеки после входа по логину: убеждаемся, что
@@ -1692,13 +2266,16 @@ export async function sendRefundPospoint(input: {
   /** «Автоввод»: кассир поменял способ возврата в Pospoint — сохраняем этот. */
   paid?: { cash: number; card: number }
   warning?: string
+  /** «Автоввод»: что вернул кассир на деле. */
+  actual?: PreActual
 }> {
   const client = await getPospointClient()
   const auto = (await detectPospointScheme(client)) === 'auto'
-  const built = auto ? printedByPospoint(input.built) : input.built
+  const { built } = input
   const payCheckNumber = built.params.payCheckNumber
+  if (!auto && built.saleIdUnknown) throw new PospointUserError(SALE_ID_UNKNOWN)
 
-  // В схеме «Автоввод» спросить нельзя — чек продажи сверяет кассир в Pospoint.
+  // В схеме «Автоввод» старого поиска нет — чек продажи сверяет кассир в Pospoint.
   if (!auto) await assertSameSale(client, built.params.idRefundReceipt, input.originalFiscalSign)
 
   if (built.ambiguous.length) {
@@ -1710,10 +2287,10 @@ export async function sendRefundPospoint(input: {
   let attempt: PendingAttempt = {
     kind: 'refund',
     inputFp: input.inputFp,
-    requestJson: built.requestJson,
+    requestJson: auto ? built.pre.requestJson : built.requestJson,
     snapshot: input.snapshot,
     at: Date.now(),
-    ...(auto ? { autoInput: true } : {}),
+    ...(auto ? { autoInput: true, pre: true } : {}),
   }
   await setPendingAttempt(payCheckNumber, attempt)
 
@@ -1725,14 +2302,19 @@ export async function sendRefundPospoint(input: {
     if (auto) {
       await log.info('refund', 'Отправляю возврат в Pospoint по схеме «Автоввод» — жду, пока кассир его оформит', {
         url: client.baseUrl,
-        params: built.params,
+        params: built.pre.params,
       })
-      const r = await registerByCashier({
+      const r = await sendByCashier({
         client,
         op: 'refund',
         payCheckNumber,
         attempt,
-        send: (wait) => client.registerRefundFull(built.params, wait),
+        sendPre: (wait) => client.sendRefundPreReceipt(built.pre.params, wait),
+        sendOld: () => {
+          if (built.saleIdUnknown) throw new PospointUserError(SALE_ID_UNKNOWN)
+          const old = printedByPospoint(built)
+          return { requestJson: old.requestJson, send: (wait) => client.registerRefundFull(old.params, wait) }
+        },
       })
       await log.info('refund', 'Pospoint: кассир оформил возврат', { answer: r.answer })
       await markPospointFmHandedOver()
@@ -1742,6 +2324,7 @@ export async function sendRefundPospoint(input: {
         recovered: false,
         ...(r.paid ? { paid: r.paid } : {}),
         ...(r.warning ? { warning: r.warning } : {}),
+        ...(r.attempt.actual ? { actual: r.attempt.actual } : {}),
       }
     }
     await log.info('refund', 'Отправляю registerRefundFull в Pospoint', { url: client.baseUrl, params: built.params })

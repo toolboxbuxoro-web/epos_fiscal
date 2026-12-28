@@ -70,6 +70,8 @@ const freshUrl = () => `http://127.0.0.${++urlSeq}:6461`
 
 const line = (over: Partial<{ q: number; price: number; discount: number; vat: number; pkg: string | null; mxik: string; name: string; barcode: string | null }> = {}) => ({
   esfItem: {
+    id: 1,
+    server_item_id: 101,
     name: over.name ?? 'Дрель ударная',
     class_code: over.mxik ?? '08467000001000000',
     package_code: over.pkg === undefined ? '1461415' : over.pkg,

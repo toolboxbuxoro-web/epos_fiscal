@@ -35,6 +35,7 @@ import {
   PospointError,
 } from '@/lib/epos/pospoint-client'
 import { openPospointResolve, subscribePospointUi } from '@/lib/epos/pospoint-autoinput'
+import { AUTO_INPUT_SWITCH } from '@/lib/epos/pospoint-probe'
 import { describeSettleResult, settlePendingAttempt } from '@/lib/epos/pospoint-settle'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
@@ -90,7 +91,7 @@ export function PospointSettings({ url, apiKey, onUrl, onKey }: Props) {
       const client = new PospointClient({ baseUrl: url, key })
       if (!(await client.health())) {
         setMsg(
-          `Pospoint не отвечает по адресу ${client.baseUrl}. Откройте программу, войдите и включите «Режим интеграции» и «Использовать локальный адрес». Если они уже включены — выключите и включите «Режим интеграции» снова.`,
+          `Pospoint не отвечает по адресу ${client.baseUrl}. Откройте программу, войдите и включите «Режим интеграции» (в новой версии — ${AUTO_INPUT_SWITCH}) и «Использовать локальный адрес». Если они уже включены — выключите и включите снова.`,
         )
         return
       }
@@ -190,7 +191,7 @@ export function PospointSettings({ url, apiKey, onUrl, onKey }: Props) {
     try {
       const r = await settlePendingAttempt(payCheckNumber)
       setMsg(describeSettleResult(r))
-      if (r.status === 'manual') openPospointResolve(payCheckNumber)
+      if (r.status === 'manual' || r.status === 'waiting') openPospointResolve(payCheckNumber)
     } catch (e) {
       setMsg(describe(e))
     } finally {
@@ -228,7 +229,8 @@ export function PospointSettings({ url, apiKey, onUrl, onKey }: Props) {
         <Input value={url} onChange={(e) => onUrl(e.target.value)} placeholder={POSPOINT_DEFAULT_URL} />
         <span className="mt-1 block text-xs text-ink-muted">
           Pospoint на этом компьютере — {POSPOINT_DEFAULT_URL}. В программе должны быть включены
-          «Режим интеграции» и «Использовать локальный адрес» (Общие настройки → Кассовый режим).
+          «Режим интеграции» и «Использовать локальный адрес» (Общие настройки → Кассовый режим), в новой
+          версии — {AUTO_INPUT_SWITCH}.
         </span>
       </label>
       <label className="block text-sm">

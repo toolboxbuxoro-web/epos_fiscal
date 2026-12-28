@@ -52,6 +52,7 @@ import {
   pospointUi,
   redactForLog,
   setLastPospointDiagnosis,
+  setPospointNewScheme,
   takeSystemSnapshot,
   uiResultForLog,
   type PospointDiagnosis,
@@ -87,6 +88,8 @@ const DOWN_LOG_AFTER = 3
 const OFD_FAIL_LOG_AFTER = 3
 /** Попытка моложе — её, возможно, ещё разбирает кассир. */
 const PENDING_MIN_AGE_MS = 10 * 60 * 1000
+/** Предчек, который кассир отложил: его статус спросить дёшево — смотрим каждую минуту. */
+const PRE_MIN_AGE_MS = 60 * 1000
 /** Не пробита, но ФМ мог подписать — напоминаем раз в сутки. */
 const PENDING_REPORT_EVERY_MS = 24 * 60 * 60 * 1000
 
@@ -258,6 +261,7 @@ export function runPospointHealthOnce(): Promise<void> {
     if (await client.health()) {
       forceRecheck = false
       await onHealthy()
+      if (pending > 0) await reviewPendingAttempts(true).catch(() => {})
       await learnIdentity(client)
       return
     }
@@ -280,6 +284,8 @@ export function runPospointHealthOnce(): Promise<void> {
     setState('down', { pending, downConfirmed: confirmed, downSince: incident.since, diagnosis: incident.diagnosis })
     if (confirmed) {
       incident.confirmedAt ??= Date.now()
+      // Подсказки кассиру зависят от схемы, а живой Pospoint мы ещё не видели.
+      setPospointNewScheme((await getSetting(SettingKey.PospointScheme).catch(() => null)) === 'auto')
       await handleDown(client, incident)
       // Починили (или ожил сам, пока смотрели) — полосу гасим сразу, а не через 10 секунд.
       if (incident?.healedNow && (await client.health())) await onHealthy()
@@ -589,14 +595,18 @@ async function watchUnsent(client: PospointClient, fmUnsent: number, terminalId:
  * settlePendingAttempt). 🚨 — только когда нужен человек: чек пробит, а
  * сохранить не вышло, или ФМ мог подписать чек мимо Pospoint. Напоминаем
  * раз в сутки, пока запись не снята.
+ *
+ * `preOnly` — только предчеки «Автоввода», без напоминаний: кассир оформил чек
+ * позже в разделе «Предчеки» — сохраняем его в ту же минуту.
  */
-async function reviewPendingAttempts(): Promise<void> {
+async function reviewPendingAttempts(preOnly = false): Promise<void> {
   // В тестовом режиме сохранить настоящий чек нельзя — ждём, пока выключат.
   if ((await getSetting(SettingKey.TestMode)) === 'true') return
   const entries = await listPendingAttempts()
   for (const [payCheckNumber, p] of entries) {
     if (isPospointForegroundBusy()) break
-    if (Date.now() - p.at < PENDING_MIN_AGE_MS) continue
+    if (preOnly && !p.pre) continue
+    if (Date.now() - p.at < (preOnly ? PRE_MIN_AGE_MS : PENDING_MIN_AGE_MS)) continue
     const source = p.kind === 'sale' ? 'fiscalize' : 'refund'
     const what = p.kind === 'sale' ? 'чек' : 'возврат'
     const r = await settlePendingAttempt(payCheckNumber, { background: true })
@@ -611,7 +621,8 @@ async function reviewPendingAttempts(): Promise<void> {
       await log.info(source, `Pospoint: попытка ${payCheckNumber} не пробита — снята из журнала`)
       continue
     }
-    if (r.status === 'none') continue
+    // Предчек открыт в Pospoint — кассиру об этом говорит полоса на экране.
+    if (preOnly || r.status === 'none' || r.status === 'waiting') continue
     if (p.reportedAt && Date.now() - p.reportedAt < PENDING_REPORT_EVERY_MS) continue
     if (r.status === 'failed') {
       await log.error(
@@ -655,7 +666,7 @@ export function runPospointFmOnce(): Promise<void> {
     // ФМ не трогаем, пока кассир сам не начал работать через Pospoint: до
     // этого им ещё может владеть старая программа (см. isPospointFmHandedOver).
     // Журнал попыток и кэш единиц ФМ не касаются — они идут как обычно.
-    await detectPospointScheme(client).catch(() => null)
+    const scheme = await detectPospointScheme(client).catch(() => null)
     try {
       if (!(await isPospointFmHandedOver())) {
         // Ключ и кассу проверяем поиском чека: ответ из базы Pospoint, без ФМ.
@@ -700,7 +711,7 @@ export function runPospointFmOnce(): Promise<void> {
       await ensureUnits(
         client,
         items.map((i) => i.class_code),
-        { maxFetch: 20, timeoutMs: 8_000, stopOnOutage: true },
+        { maxFetch: 20, timeoutMs: 8_000, stopOnOutage: true, labels: scheme === 'auto' },
       )
     } catch {
       // Справочник недоступен — на чеке единица возьмётся из прихода или «шт».

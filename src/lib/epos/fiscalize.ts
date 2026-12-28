@@ -30,6 +30,51 @@ function getEffectiveLines(build: BuildMatchResult): FiscalLine[] {
   return build.positions.flatMap((pm) => pm.candidates)
 }
 
+/**
+ * План чека, каким его оформил кассир в Pospoint («Автоввод»): убранные строки
+ * исчезают, у остальных — его количество и сумма. Товаров, которые он добавил
+ * сам, здесь нет: в нашем справочнике их не найти, о них пишет keepIssued.
+ */
+function linesAsIssued(lines: FiscalLine[], actual: PreActual | undefined): FiscalLine[] {
+  if (!actual?.itemsChanged) return lines
+  return actual.lines.flatMap((a) => {
+    const line = lines[a.index]
+    if (!line) return []
+    const pct = line.esfItem.vat_percent
+    return [
+      {
+        ...line,
+        quantity: a.amount,
+        priceTiyin: a.gross,
+        discountTiyin: a.discount,
+        vatTiyin: pct > 0 ? Math.round(((a.gross - a.discount) * pct) / (100 + pct)) : 0,
+      },
+    ]
+  })
+}
+
+/** С прихода уходит то же самое количество — резерв можно не менять. */
+function sameStock(a: FiscalLine[], b: FiscalLine[]): boolean {
+  const sum = (lines: FiscalLine[]) => {
+    const by = new Map<number, number>()
+    for (const l of lines) by.set(l.esfItem.id, (by.get(l.esfItem.id) ?? 0) + l.quantity)
+    return by
+  }
+  const x = sum(a)
+  const y = sum(b)
+  return x.size === y.size && [...x].every(([id, q]) => y.get(id) === q)
+}
+
+/** Подбор с суммой того, что оформлено на деле, — её пишем в matches. */
+function buildAsIssued(build: BuildMatchResult, lines: FiscalLine[]): BuildMatchResult {
+  const total = lines.reduce((s, c) => s + c.priceTiyin - c.discountTiyin, 0)
+  return {
+    ...build,
+    matchedTotalTiyin: total,
+    totalDiffTiyin: build.totalDiffTiyin + total - build.matchedTotalTiyin,
+  }
+}
+
 /** Строка для ленты — из плана или из того, что реально ушло в ОФД. */
 export interface PrintLine {
   name: string
@@ -142,6 +187,7 @@ import {
   type StoredReceiptItem,
 } from './pospoint'
 import { displayFiscalSign, isPospointSign, pospointSignOf } from './pospoint-autoinput'
+import type { PreActual } from './pospoint-prereceipt'
 import type { PospointScheme } from './pospoint-client'
 import type { FiscalReceiptInfo } from './types'
 
@@ -373,7 +419,9 @@ async function fiscalizeImpl(
   // (кассир мог пересобрать чек после сбоя).
   let pospointPayCheck = ''
   let pospointFp = ''
-  let recovered: { fiscal: FiscalReceiptInfo; requestJson: string; stored: StoredReceiptItem[] } | null = null
+  let recovered:
+    | { fiscal: FiscalReceiptInfo; requestJson: string; stored: StoredReceiptItem[]; warning?: string }
+    | null = null
   // Резервы прошлой попытки, которые уже подтверждаются её чеком (упала
   // только запись в БД) — повтор подтверждает их же, а не резервирует заново.
   let priorReservations: ReservationInfo[] | null = null
@@ -406,17 +454,20 @@ async function fiscalizeImpl(
           planChanged: prior.pending.inputFp !== pospointFp,
         },
       )
+      const { actual } = prior.pending
       build = snap.build
-      effectiveLines = getEffectiveLines(build)
+      effectiveLines = linesAsIssued(getEffectiveLines(build), actual)
+      if (actual?.itemsChanged) build = buildAsIssued(build, effectiveLines)
       matchedTotal = effectiveLines.reduce((s, c) => s + c.priceTiyin - c.discountTiyin, 0)
-      receivedCash = snap.receivedCash
-      receivedCard = snap.receivedCard
+      receivedCash = actual?.cash ?? snap.receivedCash
+      receivedCard = actual?.card ?? snap.receivedCard
       cardKind = snap.cardKind
       excludePayment = snap.excludePaymentTiyin
       recovered = {
         fiscal: mapPospointAnswer(prior.answer),
         requestJson: prior.pending.requestJson,
         stored: storedItemsOf(prior.pending.requestJson),
+        ...(prior.pending.warning ? { warning: prior.pending.warning } : {}),
       }
       priorReservations = (prior.pending.reservations as ReservationInfo[] | undefined) ?? null
       // Уже сохранён (например, фоновой проверкой) — второй раз не пишем.
@@ -466,7 +517,8 @@ async function fiscalizeImpl(
   }
 
   // 1-2. Сохранить ms_receipt и match.
-  const { msReceiptId, matchDbId } = await persistMatch(build, effectiveLines, opts)
+  const { msReceiptId, matchDbId: plannedMatchId } = await persistMatch(build, effectiveLines, opts)
+  let matchDbId = plannedMatchId
 
   // ── Multi-shop: атомарная резервация на сервере ДО EPOS ──────────────
   // Если включён remote-режим (общий пул через mytoolbox), резервируем
@@ -491,14 +543,7 @@ async function fiscalizeImpl(
       )
     } catch (e) {
       if (!recovered) throw e
-      await log.error(
-        'fiscalize',
-        `🚨 Pospoint: чек ${recovered.fiscal.FiscalSign} пробит, но списать остатки на сервере не удалось — поправьте приходы вручную`,
-        {
-          error: e instanceof Error ? e.message : String(e),
-          items: effectiveLines.map((c) => ({ id: c.esfItem.server_item_id, name: c.esfItem.name, qty: c.quantity })),
-        },
-      )
+      await reportStockNotTaken(recovered.fiscal.FiscalSign, effectiveLines, e)
     }
   }
   // ────────────────────────────────────────────────────────────────────
@@ -533,6 +578,8 @@ async function fiscalizeImpl(
   // Pospoint вернул уже пробитый раньше чек (14824 или поиск после сбоя).
   let sentRecovered = false
   let warning: string | undefined
+  // «Автоввод»: кассир поменял состав чека в Pospoint.
+  let changed: PreActual | undefined
   try {
     let result: {
       fiscal: FiscalReceiptInfo
@@ -541,6 +588,7 @@ async function fiscalizeImpl(
       recovered?: boolean
       paid?: { cash: number; card: number }
       warning?: string
+      actual?: PreActual
     }
     if (recovered) {
       result = recovered
@@ -602,6 +650,7 @@ async function fiscalizeImpl(
       receivedCard = result.paid.card
     }
     warning = result.warning
+    if (result.actual?.itemsChanged) changed = result.actual
   } catch (eposErr) {
     // Расширенный лог: всё что нужно понять «почему чек не пробился».
     // Сохраняется в БД, видно в Логах, можно прислать саппорту E-POS.
@@ -675,6 +724,29 @@ async function fiscalizeImpl(
     receiptSeq: fiscal.ReceiptSeq,
     qr: fiscal.QRCodeURL,
   })
+
+  // Кассир поменял состав чека в Pospoint: подбор и остатки — по тому, что ушло
+  // в ОФД. Резерв плана отпускаем и берём заново на настоящие количества —
+  // если они другие: при одной лишь скидке прежний резерв верен.
+  if (changed) {
+    const planned = effectiveLines
+    effectiveLines = linesAsIssued(effectiveLines, changed)
+    build = buildAsIssued(build, effectiveLines)
+    matchDbId = (await withDbRetry(() => persistMatch(build, effectiveLines, { ...opts, msReceiptId }))).matchDbId
+    if (reserveResult.reservations.length === 0 || !sameStock(planned, effectiveLines)) {
+      await releaseRemote(reserveResult.reservations, 'changed-in-pospoint').catch(() => {})
+      reserveResult = { reservations: [] }
+      if (effectiveLines.length > 0) {
+        try {
+          reserveResult = await withDbRetry(() =>
+            tryRemoteReserve(effectiveLines, build.receipt.id ?? msReceiptId.toString(), 1200),
+          )
+        } catch (e) {
+          await reportStockNotTaken(fiscal.FiscalSign, effectiveLines, e)
+        }
+      }
+    }
+  }
 
   // 4. Confirm резерв → server переводит qty_reserved → qty_consumed.
   // Server is authoritative. SSE придёт обратно и обновит локальный кэш.
@@ -759,7 +831,19 @@ async function fiscalizeImpl(
   }
 }
 
-/** Запись в SQLite с повтором: 3 попытки, пауза 0.5 и 1 с. */
+/** Чек уже в ОФД, а остатки под него не списались — поправит админ. */
+async function reportStockNotTaken(fiscalSign: string, lines: FiscalLine[], e: unknown): Promise<void> {
+  await log.error(
+    'fiscalize',
+    `🚨 Pospoint: чек ${fiscalSign} пробит, но списать остатки на сервере не удалось — поправьте приходы вручную`,
+    {
+      error: e instanceof Error ? e.message : String(e),
+      items: lines.map((c) => ({ id: c.esfItem.server_item_id, name: c.esfItem.name, qty: c.quantity })),
+    },
+  )
+}
+
+/** Повтор для занятой базы и сбоя сети: 3 попытки, пауза 0.5 и 1 с. */
 async function withDbRetry<T>(fn: () => Promise<T>): Promise<T> {
   let last: unknown
   for (let attempt = 1; attempt <= 3; attempt++) {
