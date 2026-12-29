@@ -1,4 +1,5 @@
 import { listEsfItems, type EsfItemWithAvailable } from '@/lib/db'
+import { markedMxiks } from '@/lib/epos/marking'
 import { log } from '@/lib/log'
 import type {
   MatchCandidate,
@@ -101,6 +102,12 @@ export interface MatcherPool {
 export interface PoolItem {
   item: EsfItemWithAvailable
   sellingPrice: Tiyin
+  /**
+   * Маркированный товар: без кода с упаковки его не продать. Подбор «на сумму» его
+   * не берёт — кода под рукой нет. Выбрать может кассир вручную или связка с
+   * товаром из МойСклад, код тогда спросят перед пробитием.
+   */
+  marked?: boolean
 }
 
 /**
@@ -198,6 +205,7 @@ export async function loadMatcherPool(opts: MatcherOptions = {}): Promise<Matche
   // редактирование БД, или баг в форме не должны положить магазин.
   const markup = Math.max(opts.markupPercent ?? DEFAULT_MARKUP, MIN_MARKUP_PERCENT)
   const roundUp = opts.roundUpToSum ?? DEFAULT_ROUND_UP_SUM
+  const marked = await markedMxiks()
   let minSellingPrice = Number.POSITIVE_INFINITY
   const items: PoolItem[] = raw.map((item) => {
     const sellingPrice = calculateSellingPrice(
@@ -209,7 +217,7 @@ export async function loadMatcherPool(opts: MatcherOptions = {}): Promise<Matche
     if (sellingPrice > 0 && sellingPrice < minSellingPrice) {
       minSellingPrice = sellingPrice
     }
-    return { item, sellingPrice }
+    return marked.has(item.class_code) ? { item, sellingPrice, marked: true } : { item, sellingPrice }
   })
   // Инициализируем мутабельную рабочую копию остатков.
   // Ключ = esfItem.id, значение = item.available в миллидолях.
@@ -633,6 +641,7 @@ export function tryPriceBucket(
   // которые уже «съедены» предыдущими позициями в этом чеке.
   const inRange: { item: EsfItemWithAvailable; sellingPrice: Tiyin; diff: number }[] = []
   for (const p of pool.items) {
+    if (p.marked) continue
     if (strictVat && p.item.vat_percent !== pos.vatPercent) continue
     if (poolRemaining(pool, p.item.id) < 1000) continue // 1 шт минимум
     // Анти-микс: партия этого товара уже занята другой позицией чека.
@@ -706,9 +715,7 @@ export function tryMultiItem(
   const maxItems = opts.maxMultiItem ?? 10
   const strictVat = opts.vatStrict === true
 
-  const filtered = strictVat
-    ? pool.items.filter((p) => p.item.vat_percent === pos.vatPercent)
-    : pool.items
+  const filtered = pool.items.filter((p) => !p.marked && (!strictVat || p.item.vat_percent === pos.vatPercent))
   if (filtered.length === 0) return null
 
   // Сортируем по убыванию ПРОДАЖНОЙ цены (без копирования если можно).
@@ -801,6 +808,7 @@ export function canSplitToLevel(
   const strictVat = opts.vatStrict === true
   let cnt = 0
   for (const p of pool.items) {
+    if (p.marked) continue
     if (strictVat && p.item.vat_percent !== pos.vatPercent) continue
     if (Math.floor(poolRemaining(pool, p.item.id) / 1000) < 1) continue
     if (Math.abs(p.sellingPrice - targetAvg) > radius) continue

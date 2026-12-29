@@ -55,6 +55,7 @@ import {
   type PospointXReport,
   type PospointZReport,
 } from './pospoint-client'
+import { marksNeeded, type MarkLine } from './marking'
 import type { FiscalReceiptInfo } from './types'
 import {
   AUTO_INPUT_SWITCH,
@@ -146,6 +147,8 @@ export interface PospointLine {
   /** Сумма строки до скидки, тийины. */
   priceTiyin: number
   discountTiyin: number
+  /** Коды маркировки отсканированных штук. */
+  markCodes?: string[]
 }
 
 export interface PospointUnit {
@@ -165,6 +168,8 @@ export interface StoredReceiptItem {
   Barcode: string
   PackageCode: string
   OwnerType: 0 | 1 | 2
+  /** Коды маркировки проданных или возвращённых штук. */
+  Labels?: string[]
 }
 
 const VALID_TAX = [0, 6, 12]
@@ -238,6 +243,7 @@ export function toPospointItem(line: PospointLine, unit: PospointUnit): {
     taxPercent: esfItem.vat_percent,
     ...(discountTiyin > 0 ? { discount: discountTiyin / 100 } : {}),
     ...(barcode ? { barcode } : {}),
+    ...(line.markCodes?.length ? { mkCode: line.markCodes } : {}),
   }
   const stored: StoredReceiptItem = {
     Name: name,
@@ -250,6 +256,7 @@ export function toPospointItem(line: PospointLine, unit: PospointUnit): {
     Barcode: barcode ?? '0',
     PackageCode: String(unit.packageCode || ''),
     OwnerType: ownerTypeOf(esfItem.owner_type),
+    ...(line.markCodes?.length ? { Labels: line.markCodes } : {}),
   }
   return { item, stored }
 }
@@ -287,6 +294,7 @@ export function buildPospointSale(input: {
     type: 'SALE',
     payCheckNumber: input.payCheckNumber,
     print: false,
+    ...(converted.some((c) => c.item.mkCode) ? { mkDetailed: true } : {}),
     ...(input.receivedCard > 0 && input.cardKind ? { cardType: CARD_TYPE[input.cardKind] } : {}),
   }
   const stored = converted.map((c) => c.stored)
@@ -308,7 +316,7 @@ export function buildPospointSale(input: {
 /** Та же продажа предчеком: у строк — наш артикул, печатает Pospoint сам. */
 function preSaleOf(built: PospointSaleBuild, lines: PospointLine[]): { params: PospointPreSaleParams; requestJson: string } {
   const skus = preReceiptSkus(lines.map((l) => l.esfItem))
-  const { items, byCash, byCard, payCheckNumber, cardType } = built.params
+  const { items, byCash, byCard, payCheckNumber, cardType, mkDetailed } = built.params
   const params: PospointPreSaleParams = {
     payCheckNumber,
     type: 'SALE',
@@ -316,6 +324,7 @@ function preSaleOf(built: PospointSaleBuild, lines: PospointLine[]): { params: P
     byCash,
     byCard,
     ...(cardType ? { cardType } : {}),
+    ...(mkDetailed ? { mkDetailed } : {}),
   }
   return { params, requestJson: withMethod(built.requestJson, 'sendPreReceipt', params) }
 }
@@ -405,6 +414,8 @@ interface UnitsCache {
 /** Справочник tasnif меняется редко — обновляем раз в месяц, промахи — раз в сутки. */
 const UNITS_TTL_SEC = 30 * 24 * 3600
 const UNITS_MISS_TTL_SEC = 24 * 3600
+/** Маркировку вводят по новым группам товаров — признак фоном перечитываем раз в сутки. */
+export const LABEL_REFRESH_SEC = 24 * 3600
 
 async function loadUnitsCache(): Promise<UnitsCache> {
   try {
@@ -429,29 +440,43 @@ export async function ensureUnits(
     stopOnOutage?: boolean
     /** Дотянуть и признак маркировки: в записях до 0.15 его нет. */
     labels?: boolean
+    /** Перечитать записи старше этого. */
+    maxAgeSec?: number
     /** Перечитать, даже если запись свежая. */
     force?: boolean
+    onError?: (e: unknown) => void
   } = {},
 ): Promise<UnitsCache> {
   const cache = await loadUnitsCache()
   const now = Math.floor(Date.now() / 1000)
   const stale = (e: UnitsCacheEntry | undefined) =>
-    !e || opts.force || now - e.at > (e.miss ? UNITS_MISS_TTL_SEC : UNITS_TTL_SEC) || (!!opts.labels && !e.miss && e.label === undefined)
+    !e ||
+    opts.force ||
+    now - e.at > Math.min(e.miss ? UNITS_MISS_TTL_SEC : UNITS_TTL_SEC, opts.maxAgeSec ?? Infinity) ||
+    (!!opts.labels && e.label === undefined)
   const missing = [...new Set(mxiks)].filter((m) => m && stale(cache[m]))
   let changed = false
   for (const mxik of missing.slice(0, opts.maxFetch ?? missing.length)) {
     try {
       const found = await client.getMxikInfo(mxik, opts.timeoutMs)
       const entry = found.find((f) => f.mxik === mxik)
+      const prev = cache[mxik]
+      if (!entry?.packages?.length && prev?.packages.length && !opts.force) {
+        // Справочник промолчал о том, что уже знал: единицы и признак не теряем.
+        cache[mxik] = { ...prev, at: now, label: entry?.label ?? prev.label ?? 0 }
+        changed = true
+        continue
+      }
       cache[mxik] = entry?.packages?.length
         ? {
             at: now,
             packages: entry.packages.map((p) => ({ code: p.code, name: (p.nameRu ?? p.nameLat ?? p.nameUz ?? '').trim() })),
             label: entry.label ?? 0,
           }
-        : { at: now, packages: [], miss: true }
+        : { at: now, packages: [], miss: true, label: entry?.label ?? 0 }
       changed = true
     } catch (e) {
+      opts.onError?.(e)
       if (opts.stopOnOutage && (e instanceof PospointUnavailableError || e instanceof PospointNoAnswerError)) break
     }
   }
@@ -499,6 +524,47 @@ export function pickUnit(
     return { packageCode: byName.code, unit: byName.name || 'шт', note: 'код единицы взят из справочника' }
   }
   return { packageCode: 0, unit: 'шт', note: 'нет кода единицы — в ОФД уйдёт без единицы измерения', bad: true }
+}
+
+/**
+ * Какие строки маркированные (`marks` — сколько кодов нужно). Признак — из
+ * справочника Pospoint. Справочник не ответил, а раньше про этот ИКПУ не
+ * спрашивали — ошибка: наугад маркированный товар мог бы уйти без кода.
+ */
+export async function findMarkedLines(
+  client: PospointClient,
+  lines: Array<{ index: number; name: string; mxik: string; packageCode: string | null; quantity: number }>,
+  op: 'sale' | 'refund',
+): Promise<MarkLine[]> {
+  let cause: unknown
+  const cache = await ensureUnits(
+    client,
+    lines.map((l) => l.mxik),
+    { timeoutMs: 8_000, stopOnOutage: true, labels: true, onError: (e) => (cause = e) },
+  )
+  const marked: MarkLine[] = []
+  const unknown: string[] = []
+  for (const { index, name, mxik, packageCode, quantity } of lines) {
+    const label = cache[mxik]?.label
+    if (label === undefined) unknown.push(name)
+    else if (label > 0) {
+      marked.push({ index, name, mxik, packageCode: pickUnit(cache, mxik, packageCode, true).packageCode, need: marksNeeded(quantity) })
+    }
+  }
+  if (!unknown.length) return marked
+  // Pospoint выключен или не принял ключ — кассиру нужна эта причина, а не её следствие.
+  if (cause instanceof PospointUnavailableError || (cause instanceof PospointError && cause.has(14800, -10, -12, -555))) {
+    throw toUserError(cause, op)
+  }
+  await log.error('fiscalize', 'Pospoint: справочник не сказал, маркированный ли товар, — чек или возврат остановлен', {
+    op,
+    items: unknown,
+    error: cause instanceof Error ? cause.message : String(cause),
+  })
+  throw new PospointUserError(
+    `Не удалось узнать, нужен ли код маркировки: ${unknown.map((n) => `«${n}»`).join(', ')}. ` +
+      `${op === 'sale' ? 'Чек не пробит' : 'Возврат не оформлен'}. Проверьте интернет и нажмите ещё раз.`,
+  )
 }
 
 /** Плохие единицы — error на сервер, не чаще раза в сутки на ИКПУ. */
@@ -1738,6 +1804,15 @@ async function keepLateCashierAnswer(input: Parameters<typeof keepCashierAnswer>
   return { ...r, warning: r.warning ? `${r.warning} ${paper}` : paper }
 }
 
+/** «Товар» — причина: какие коды Pospoint не принял (mkDetailed). */
+function mkErrorsOf(e: PospointError): string {
+  const list = e.errors.flatMap((x) => {
+    const l = (x.data as { mkErrorList?: Array<{ name?: string; error?: string }> } | undefined)?.mkErrorList
+    return Array.isArray(l) ? l : []
+  })
+  return [...new Set(list.map((x) => `«${x.name ?? 'товар'}»${x.error ? ` — ${x.error}` : ''}`))].join('; ')
+}
+
 /** Сообщение кассиру по кодам Pospoint. Неизвестное остаётся технической ошибкой. */
 export function toUserError(e: unknown, op: Operation): Error {
   if (e instanceof PospointUserError) return e
@@ -1784,8 +1859,10 @@ export function toUserError(e: unknown, op: Operation): Error {
     )
   }
   if (e.has(14823, 14826)) {
+    const bad = mkErrorsOf(e)
     return msg(
-      'В чеке есть товар с обязательной маркировкой, а её код не указан или не принят. Уберите этот товар из чека или продайте его прямо в Pospoint, отсканировав код.',
+      `Pospoint не принял код маркировки${bad ? `: ${bad}` : ''}. ` +
+        `${op === 'refund' ? 'Возврат не оформлен' : 'Чек не пробит'}. Нажмите ещё раз и отсканируйте код с товара заново.`,
     )
   }
   if (e.has(14825)) {
@@ -2007,7 +2084,8 @@ export async function fiscalizePospoint(input: {
 /**
  * Pospoint отверг чек по справочнику. Единица или ИКПУ (14825) — перечитываем
  * справочник, чтобы повтор ушёл с верной единицей. Маркировка (14823, 14826) —
- * называем товар: на глаз кассир его не узнает.
+ * тоже: если товар стал маркированным недавно, повтор уже спросит код. И называем
+ * товар: на глаз кассир его не узнает.
  */
 async function afterCatalogReject(client: PospointClient, e: unknown, lines: PospointLine[]): Promise<unknown> {
   // «Исход неизвестен» несёт те же коды, но чек мог быть оформлен — не трогаем.
@@ -2017,9 +2095,9 @@ async function afterCatalogReject(client: PospointClient, e: unknown, lines: Pos
   const cache = await ensureUnits(
     client,
     lines.map((l) => l.esfItem.class_code),
-    { timeoutMs: 8_000, stopOnOutage: true, labels: true, force: unit },
+    { timeoutMs: 8_000, stopOnOutage: true, labels: true, force: true },
   )
-  if (unit) return e
+  if (unit || lines.some((l) => l.markCodes?.length)) return e
   const names = lines.filter((l) => (cache[l.esfItem.class_code]?.label ?? 0) > 0).map((l) => `«${l.esfItem.name}»`)
   return names.length ? new PospointUserError(`${e.message} Похоже, это ${names.join(', ')}.`, e.codes) : e
 }
@@ -2040,6 +2118,8 @@ export interface RefundLine {
   VATPercent?: number
   packageCode?: string
   OwnerType?: number
+  /** Коды маркировки возвращаемых штук. */
+  markCodes?: string[]
 }
 
 /** Номер документа возврата: `<номер продажи>-R<n>`. */
@@ -2100,12 +2180,13 @@ export function buildPospointRefund(input: {
   const items: PospointRefundItem[] = input.lines.map((l, i) => {
     const k = l.Amount / 1000
     const si = saleItems[input.originalIndexes[i] ?? -1]
+    const marks = l.markCodes?.length ? { mkCode: l.markCodes } : {}
     if (!si) {
       // Старый формат без params — цена из суммы строки (для целых штук точна).
       const price = Math.round(l.Price / k) / 100
       ceilingExact += l.Price - (l.Discount ?? 0)
       const barcode = barcodeOf(l.Barcode)
-      return { name: l.Name, ...(l.spic ? { mxik: l.spic } : {}), ...(barcode ? { barcode } : {}), amount: k, price }
+      return { name: l.Name, ...(l.spic ? { mxik: l.spic } : {}), ...(barcode ? { barcode } : {}), amount: k, price, ...marks }
     }
     // Касса ищет строку продажи по ИКПУ или штрихкоду, по названию — только
     // если ни того, ни другого нет. В одном чеке бывает несколько товаров с
@@ -2124,6 +2205,7 @@ export function buildPospointRefund(input: {
       amount: k,
       // Цена — ровно та, что ушла в продаже (касса её не сверяет, но ОФД — да).
       price: si.price,
+      ...marks,
     }
   })
 
@@ -2174,6 +2256,7 @@ export function buildPospointRefund(input: {
         Barcode: l.Barcode ?? '0',
         PackageCode: l.packageCode ?? '',
         OwnerType: ownerTypeOf(l.OwnerType),
+        ...(l.markCodes?.length ? { Labels: l.markCodes } : {}),
       })),
     },
   })
@@ -2192,10 +2275,11 @@ export function buildPospointRefund(input: {
           items: input.lines.map((l, i): PospointPreRefundItem => {
             const amount = l.Amount / 1000
             const si = saleItems[input.originalIndexes[i] ?? -1]
-            if (si?.sku) return { sku: si.sku, amount }
+            const marks = l.markCodes?.length ? { mkCode: l.markCodes } : {}
+            if (si?.sku) return { sku: si.sku, amount, ...marks }
             const barcode = si ? si.barcode : barcodeOf(l.Barcode)
             const mxik = si ? si.mxik : l.spic
-            return { ...(mxik ? { mxik } : {}), ...(barcode ? { barcode } : {}), name: si?.name ?? l.Name, amount }
+            return { ...(mxik ? { mxik } : {}), ...(barcode ? { barcode } : {}), name: si?.name ?? l.Name, amount, ...marks }
           }),
         }),
   }

@@ -12,7 +12,7 @@ import {
   type FiscalReceiptRow,
   type RefundState,
 } from '@/lib/db'
-import { formatDateTime, tiyinToSumDisplay } from '@/lib/format'
+import { formatDateTime, parseFiscalDateTime, tiyinToSumDisplay } from '@/lib/format'
 import {
   formatPrintDate,
   formatQtyForPrint,
@@ -272,24 +272,12 @@ export default function History() {
     }
   }
 
-  function parseFiscalDateTime(s: string): number {
-    // Формат YYYYMMDDHHMMSS → epoch sec
-    if (!/^\d{14}$/.test(s)) return 0
-    const y = Number(s.slice(0, 4))
-    const m = Number(s.slice(4, 6)) - 1
-    const d = Number(s.slice(6, 8))
-    const h = Number(s.slice(8, 10))
-    const mi = Number(s.slice(10, 12))
-    const se = Number(s.slice(12, 14))
-    return Math.floor(Date.UTC(y, m, d, h, mi, se) / 1000)
-  }
-
   return (
     <div className="space-y-4">
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">История</h1>
         <p className="mt-1 text-sm text-ink-muted">
-          Чеки, фискализированные через EPOS Communicator.
+          Все чеки, пробитые на этой кассе.
         </p>
       </div>
 

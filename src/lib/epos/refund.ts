@@ -31,11 +31,13 @@
 import {
   buildPospointRefund,
   clearPendingAttempt,
+  findMarkedLines,
   fiscalFormatOf,
   getPendingAttempt,
   inputFingerprint,
   isPospointShiftClosed,
   isPrintedByPospoint,
+  getPospointClient,
   mapPospointAnswer,
   PospointOutcomeUnknownError,
   pospointRefundPayCheck,
@@ -43,7 +45,19 @@ import {
   resolvePendingAttempt,
   runPospointForeground,
   sendRefundPospoint,
+  storedItemsOf,
 } from './pospoint'
+import {
+  labelsOf,
+  labelsOfRequest,
+  MarkCodesNeededError,
+  MarkedRefundBlockedError,
+  marksComplete,
+  marksNeeded,
+  withMarkCodes,
+  type MarkCodes,
+  type MarkLine,
+} from './marking'
 import type { PreActual } from './pospoint-prereceipt'
 import { isPospointSign } from './pospoint-autoinput'
 import {
@@ -129,6 +143,13 @@ export interface ProcessRefundOptions {
    *   - Кнопка «Возврат» в History остаётся активной (можно вернуть остаток)
    */
   selectedItems?: PartialRefundItem[]
+  /** Коды маркировки по строкам возврата. Спрашивает у кассира сам processRefund(). */
+  markCodes?: MarkCodes
+  /**
+   * Администратор разрешил вернуть маркированный товар без кода: в чеке продажи
+   * его нет, и иначе ошибочный чек не исправить никогда.
+   */
+  allowWithoutMarkCodes?: boolean
   /**
    * Без печати — когда фоновая проверка сохраняет возврат Pospoint, который
    * пробит раньше, а покупатель давно ушёл.
@@ -170,7 +191,9 @@ export class RefundAlreadyExistsError extends Error {
 export async function processRefund(opts: ProcessRefundOptions): Promise<ProcessRefundResult> {
   // Pospoint: операции с кассой строго по одной (см. runPospointForeground).
   if ((await getSetting(SettingKey.FiscalBackend)) === 'pospoint') {
-    return runPospointForeground(() => processRefundImpl(opts))
+    return withMarkCodes(opts.silent, (markCodes) =>
+      runPospointForeground(() => processRefundImpl(markCodes ? { ...opts, markCodes } : opts)),
+    )
   }
   return processRefundImpl(opts)
 }
@@ -251,6 +274,57 @@ function refundAsIssued(plan: RefundPlan, actual: PreActual | undefined, saleIte
     })),
     refundItemsTotal: lines.reduce((s, l) => s + l.gross - l.discount, 0),
   }
+}
+
+/**
+ * Маркированный товар без кода не возвращаем. Продан с кодом — кассир сканирует
+ * возвращаемые штуки, и коды должны быть из этого чека. Продан без кода (до
+ * 0.16 или мимо нашей программы) — сверить не с чем: только с разрешения
+ * администратора.
+ */
+async function requireRefundMarkCodes(
+  saleRequestJson: string,
+  previousRefunds: FiscalRefundRow[],
+  lines: Array<{ it: JsonRpcItem; saleIndex: number }>,
+  opts: ProcessRefundOptions,
+): Promise<MarkCodes> {
+  const saleItems = storedItemsOf(saleRequestJson)
+  const returned = new Set(previousRefunds.flatMap((r) => labelsOfRequest(r.request_json)))
+  const toScan: MarkLine[] = []
+  const withoutCodes: Array<{ index: number; name: string; mxik: string; packageCode: string | null; quantity: number }> = []
+  const blocked: string[] = []
+  const added: string[] = []
+  const known: MarkCodes = {}
+  lines.forEach(({ it, saleIndex }, index) => {
+    const sold = labelsOf(saleItems[saleIndex])
+    const base = { index, name: it.Name, mxik: it.spic }
+    if (!sold.length) {
+      if (!it.spic) added.push(it.Name)
+      else withoutCodes.push({ ...base, packageCode: it.packageCode, quantity: it.Amount })
+      return
+    }
+    // Весовой товар: код один на всю строку, вернуть его можно и по частям.
+    const allowed = it.Amount % 1000 === 0 && sold.length > 1 ? sold.filter((c) => !returned.has(c)) : sold
+    const need = Math.min(marksNeeded(it.Amount), sold.length)
+    if (allowed.length < need) blocked.push(it.Name)
+    // Код стёрт или потерян, а возвращают всю строку — какие это коды, известно.
+    else if (opts.allowWithoutMarkCodes && allowed.length === need) known[index] = allowed
+    else toScan.push({ ...base, packageCode: Number(it.packageCode) || 0, need, allowed })
+  })
+
+  if (withoutCodes.length && !opts.allowWithoutMarkCodes) {
+    const marked = await findMarkedLines(await getPospointClient(), withoutCodes, 'refund')
+    blocked.push(...marked.map((m) => m.name))
+  }
+  if ((blocked.length || added.length) && !opts.allowWithoutMarkCodes) throw new MarkedRefundBlockedError(blocked, added)
+  if (toScan.length && !marksComplete(toScan, opts.markCodes)) throw new MarkCodesNeededError({ kind: 'refund', lines: toScan })
+  if (opts.allowWithoutMarkCodes) {
+    await log.error('refund', 'Возврат маркированного товара без кода маркировки — разрешил администратор', {
+      originalFiscalId: opts.originalFiscalId,
+      items: lines.map((l) => l.it.Name),
+    })
+  }
+  return { ...known, ...opts.markCodes }
 }
 
 async function processRefundImpl(opts: ProcessRefundOptions): Promise<ProcessRefundResult> {
@@ -378,12 +452,21 @@ async function processRefundImpl(opts: ProcessRefundOptions): Promise<ProcessRef
       const originalIndexes = isPartial
         ? snapshotEntries.map((e) => e.originalItemIndex)
         : refundItems.map((_, i) => i)
+      const markCodes = await requireRefundMarkCodes(
+        original.fr.request_json,
+        previousRefunds,
+        refundItems.map((it, i) => ({ it, saleIndex: originalIndexes[i]! })),
+        opts,
+      )
       const built = buildPospointRefund({
         originalRequestJson: original.fr.request_json,
         originalReceiptSeq: original.fr.receipt_seq,
         originalFiscalSign: original.fr.fiscal_sign,
         full: !isPartial,
-        lines: refundItems,
+        lines: refundItems.map((it, i) => {
+          const codes = markCodes[i]
+          return codes?.length ? { ...it, markCodes: codes } : it
+        }),
         originalIndexes,
         refundCash,
         refundCard,

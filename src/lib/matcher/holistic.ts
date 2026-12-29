@@ -186,7 +186,7 @@ function planHolisticWithCap(
   // Working pool — клонируем `available` чтобы не мутировать оригинал.
   // Сортировка по (sellingPrice DESC, item.id ASC) — детерминизм.
   const rawWorking: WorkingItem[] = pool.items
-    .filter((p) => p.sellingPrice > 0 && Math.floor(p.item.available / 1000) >= 1)
+    .filter((p) => !p.marked && p.sellingPrice > 0 && Math.floor(p.item.available / 1000) >= 1)
     .map((p) => ({
       poolItem: p,
       // Потолок применяем ЗДЕСЬ — и жадная фаза, и точная сборка, и добор

@@ -24,9 +24,11 @@ interface Props {
   open: boolean
   onClose: () => void
   onUnlocked?: () => void
+  /** Разрешить одно действие, а не режим разработчика: что именно разрешают. */
+  purpose?: { title: string; text: string }
 }
 
-export function AdminUnlockModal({ open, onClose, onUnlocked }: Props) {
+export function AdminUnlockModal({ open, onClose, onUnlocked, purpose }: Props) {
   const [mode, setMode] = useState<'loading' | 'setup' | 'verify'>('loading')
   const [login, setLogin] = useState('')
   const [password, setPassword] = useState('')
@@ -66,8 +68,8 @@ export function AdminUnlockModal({ open, onClose, onUnlocked }: Props) {
           return
         }
         await setPin(pin)
-        unlockDevMode()
-        toast.success('PIN установлен. Режим разработчика активирован.')
+        if (!purpose) unlockDevMode()
+        toast.success(purpose ? 'PIN установлен' : 'PIN установлен. Режим разработчика активирован.')
         onUnlocked?.()
         onClose()
         return
@@ -79,8 +81,10 @@ export function AdminUnlockModal({ open, onClose, onUnlocked }: Props) {
         setError('Неверный PIN.')
         return
       }
-      unlockDevMode()
-      toast.success('Режим разработчика активирован')
+      if (!purpose) {
+        unlockDevMode()
+        toast.success('Режим разработчика активирован')
+      }
       onUnlocked?.()
       onClose()
     } catch (err) {
@@ -90,15 +94,21 @@ export function AdminUnlockModal({ open, onClose, onUnlocked }: Props) {
     }
   }
 
-  const title =
-    mode === 'setup' ? 'Создать PIN администратора' : 'Активировать режим разработчика'
+  const title = purpose
+    ? purpose.title
+    : mode === 'setup' ? 'Создать PIN администратора' : 'Активировать режим разработчика'
 
   return (
     <Modal open={open} onClose={onClose} title={title} size="sm">
       <div className="flex items-start gap-3 mb-4 p-3 rounded-md bg-info-soft border border-info/20">
         <ShieldCheck size={18} className="text-info shrink-0 mt-0.5" />
         <div className="text-caption text-ink-muted">
-          {mode === 'setup' ? (
+          {purpose ? (
+            <>
+              {purpose.text}
+              {mode === 'setup' && ' PIN администратора ещё не задан — придумайте его сейчас.'}
+            </>
+          ) : mode === 'setup' ? (
             <>
               <strong className="text-ink">Первый вход.</strong> Установите PIN — он
               будет нужен в дальнейшем чтобы разблокировать диагностические
@@ -185,7 +195,7 @@ export function AdminUnlockModal({ open, onClose, onUnlocked }: Props) {
             disabled={mode === 'loading'}
             icon={!busy ? <LogIn size={14} /> : undefined}
           >
-            {mode === 'setup' ? 'Создать и войти' : 'Активировать'}
+            {purpose ? 'Разрешить' : mode === 'setup' ? 'Создать и войти' : 'Активировать'}
           </Button>
         </div>
       </form>

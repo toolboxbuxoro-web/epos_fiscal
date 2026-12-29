@@ -172,6 +172,7 @@ import { kickFdsSync, sendPendingToOfd, type PendingSendResult } from './fds-syn
 import {
   clearPendingAttempt,
   detectPospointScheme,
+  findMarkedLines,
   fiscalizePospoint,
   getPendingAttempt,
   getPospointClient,
@@ -187,6 +188,7 @@ import {
   type StoredReceiptItem,
 } from './pospoint'
 import { displayFiscalSign, isPospointSign, pospointSignOf } from './pospoint-autoinput'
+import { MarkCodesNeededError, marksComplete, withMarkCodes, type MarkCodes } from './marking'
 import type { PreActual } from './pospoint-prereceipt'
 import type { PospointScheme } from './pospoint-client'
 import type { FiscalReceiptInfo } from './types'
@@ -236,6 +238,8 @@ export interface FiscalizeOptions {
    * `fiscal_receipts.excluded_payment_tiyin` для отчёта «что ушло мимо ОФД».
    */
   excludePaymentTiyin?: number
+  /** Коды маркировки по строкам чека. Спрашивает у кассира сам fiscalize(). */
+  markCodes?: MarkCodes
   /**
    * Без печати чека — когда фоновая проверка сохраняет чек Pospoint, который
    * пробит раньше, а покупатель давно ушёл.
@@ -276,7 +280,11 @@ export async function fiscalize(
   // доведение). Другие бэкенды не трогаем — у Communicator нет таймаутов,
   // и зависший чек там не должен держать следующий.
   if ((await getSetting(SettingKey.FiscalBackend)) === 'pospoint') {
-    return runPospointForeground(() => fiscalizeImpl(build, opts))
+    // Коды маркировки спрашиваем, отпустив кассу: пока кассир сканирует, ничего
+    // не зарезервировано и не отправлено, а проверка кода идёт через Pospoint.
+    return withMarkCodes(opts.silent, (markCodes) =>
+      runPospointForeground(() => fiscalizeImpl(build, markCodes ? { ...opts, markCodes } : opts)),
+    )
   }
   return fiscalizeImpl(build, opts)
 }
@@ -516,6 +524,11 @@ async function fiscalizeImpl(
     )
   }
 
+  // ── Маркированный товар без кода маркировки не продаём ──
+  // Проверяем здесь, а не на экране: так запрет не обойти ни одним путём. До
+  // резерва — пока кассир сканирует, остатки свободны.
+  if (pospointPayCheck && !recovered) await requireMarkCodes(effectiveLines, opts.markCodes)
+
   // 1-2. Сохранить ms_receipt и match.
   const { msReceiptId, matchDbId: plannedMatchId } = await persistMatch(build, effectiveLines, opts)
   let matchDbId = plannedMatchId
@@ -622,7 +635,10 @@ async function fiscalizeImpl(
         excludePaymentTiyin: excludePayment,
       }
       result = await fiscalizePospoint({
-        lines: effectiveLines,
+        lines: effectiveLines.map((l, i) => {
+          const markCodes = opts.markCodes?.[i]
+          return markCodes?.length ? { ...l, markCodes } : l
+        }),
         receivedCash,
         receivedCard,
         cardKind,
@@ -829,6 +845,22 @@ async function fiscalizeImpl(
     ...(printedByPospoint ? { printedByPospoint: true } : {}),
     ...(warning ? { warning } : {}),
   }
+}
+
+/** Нет кодов у маркированных строк — MarkCodesNeededError, их спросят у кассира. */
+async function requireMarkCodes(lines: FiscalLine[], codes: MarkCodes | undefined): Promise<void> {
+  const marked = await findMarkedLines(
+    await getPospointClient(),
+    lines.map((l, index) => ({
+      index,
+      name: l.esfItem.name,
+      mxik: l.esfItem.class_code,
+      packageCode: l.esfItem.package_code,
+      quantity: l.quantity,
+    })),
+    'sale',
+  )
+  if (marked.length && !marksComplete(marked, codes)) throw new MarkCodesNeededError({ kind: 'sale', lines: marked })
 }
 
 /** Чек уже в ОФД, а остатки под него не списались — поправит админ. */

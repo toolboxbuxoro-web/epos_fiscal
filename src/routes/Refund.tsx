@@ -38,6 +38,7 @@ import {
   ShiftNotOpenError,
 } from '@/lib/epos'
 import { extractPositions } from '@/lib/matcher'
+import { MarkCodesCancelledError, MarkedRefundBlockedError } from '@/lib/epos/marking'
 import { displayFiscalSign } from '@/lib/epos/pospoint-autoinput'
 import { parseRequestJsonReceipt } from '@/lib/epos/request-json'
 import type { MsSaleDocument } from '@/lib/moysklad'
@@ -50,7 +51,8 @@ import {
   toast,
 } from '@/components/ui'
 import { Input } from '@/components/ui/Input'
-import { formatDateTime, tiyinToSumDisplay } from '@/lib/format'
+import { AdminUnlockModal } from '@/components/AdminUnlockModal'
+import { formatDateTime, parseFiscalDateTime, tiyinToSumDisplay } from '@/lib/format'
 
 interface OriginalItem {
   name: string
@@ -97,6 +99,9 @@ export default function Refund() {
   // продажи. Отдельно от `error`, чтобы показать понятный баннер с кнопкой
   // «Перейти в Смену» вместо generic-текста formatErrorForUser.
   const [shiftNotOpen, setShiftNotOpen] = useState(false)
+  // Маркированный товар без кода: вернуть может только администратор.
+  const [noMarkCode, setNoMarkCode] = useState(false)
+  const [adminOpen, setAdminOpen] = useState(false)
   /**
    * Режим возврата:
    *   - 'full' — возвращаем ВСЕ позиции оригинала (default если refund'ов ещё нет)
@@ -286,7 +291,7 @@ export default function Refund() {
   const overRefund = totalRefundTiyin > itemsRefundTotalTiyin
   const noRefund = totalRefundTiyin <= 0 || itemsRefundTotalTiyin <= 0
 
-  async function doRefund() {
+  async function doRefund(allowWithoutMarkCodes = false) {
     if (!fiscalReceipt) return
     // СИНХРОННЫЙ lock против двойного клика — отрабатывает до любого await,
     // когда setSubmitting ещё не успел зафиксироваться в React state.
@@ -296,6 +301,7 @@ export default function Refund() {
     setSubmitting(true)
     setError(null)
     setShiftNotOpen(false)
+    setNoMarkCode(false)
     try {
       // TOCTOU-защита: между загрузкой страницы и кликом мог пройти большой
       // промежуток времени — другой пользователь/сессия могла оформить refund.
@@ -357,6 +363,7 @@ export default function Refund() {
         refundQrTiyin: 0,
         reason: reason.trim() || undefined,
         selectedItems,
+        allowWithoutMarkCodes,
       })
       toast.success(
         res.printedByPospoint
@@ -385,6 +392,7 @@ export default function Refund() {
         toast.error(e.message, { duration: 6000 })
         return
       }
+      setNoMarkCode(e instanceof MarkedRefundBlockedError || e instanceof MarkCodesCancelledError)
       setError(formatErrorForUser(e))
     } finally {
       setSubmitting(false)
@@ -451,7 +459,7 @@ export default function Refund() {
                 overRefund ||
                 items.length === 0
               }
-              onClick={doRefund}
+              onClick={() => void doRefund()}
             >
               Подтвердить возврат
             </Button>
@@ -503,10 +511,26 @@ export default function Refund() {
         <Card className="border-danger/20 bg-danger-soft">
           <Card.Body className="flex items-start gap-3">
             <AlertCircle size={18} className="text-danger shrink-0 mt-0.5" />
-            <div className="text-body text-danger">{error}</div>
+            <div className="space-y-2">
+              <div className="text-body text-danger">{error}</div>
+              {noMarkCode && (
+                <Button variant="secondary" size="sm" disabled={submitting} onClick={() => setAdminOpen(true)}>
+                  Вернуть без кода (администратор)
+                </Button>
+              )}
+            </div>
           </Card.Body>
         </Card>
       )}
+      <AdminUnlockModal
+        open={adminOpen}
+        onClose={() => setAdminOpen(false)}
+        onUnlocked={() => void doRefund(true)}
+        purpose={{
+          title: 'Возврат без кода маркировки',
+          text: 'Маркированный товар возвращают по коду. Без кода — только чтобы исправить ошибочный чек. Запись о таком возврате уйдёт на сервер.',
+        }}
+      />
 
       {/* Оригинальный чек из МойСклад — что покупатель реально купил
           по кассе МС (до подмены ИКПУ). Кассир сверяет: тот ли товар. */}
@@ -827,19 +851,4 @@ function parseSumToTiyin(s: string): number {
   const n = Number.parseFloat(cleaned)
   if (!Number.isFinite(n) || n < 0) return 0
   return Math.round(n * 100)
-}
-
-function parseFiscalDateTime(s: string): number {
-  if (!/^\d{14}$/.test(s)) return 0
-  const y = Number(s.slice(0, 4))
-  const m = Number(s.slice(4, 6)) - 1
-  const d = Number(s.slice(6, 8))
-  const h = Number(s.slice(8, 10))
-  const mi = Number(s.slice(10, 12))
-  const se = Number(s.slice(12, 14))
-  // ВАЖНО: Communicator возвращает время в локальной TZ магазина (Asia/Tashkent
-  // +5). Раньше использовали Date.UTC(...) — это интерпретировало строку как
-  // UTC, что давало смещение в 5 часов (продажа в 14:00 показывалась как 09:00).
-  // Используем локальный конструктор Date — он трактует поля как локальное время.
-  return Math.floor(new Date(y, m, d, h, mi, se).getTime() / 1000)
 }

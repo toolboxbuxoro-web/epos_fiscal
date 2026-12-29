@@ -15,6 +15,7 @@ import { cn } from '@/lib/cn'
 import { signOut } from '@/lib/inventory'
 import { getSetting, SettingKey } from '@/lib/db'
 import { SystemStatusPanel } from './SystemStatusPanel'
+import { MarkCodesDialog } from './MarkCodesDialog'
 import { PospointAutoInput, PospointPendingBanner } from './PospointAutoInput'
 import { PospointBanner } from './PospointBanner'
 import { TestModeBanner, TestModeDot } from './TestModeBanner'
@@ -159,6 +160,7 @@ export default function Layout() {
       </main>
 
       <PospointAutoInput />
+      <MarkCodesDialog />
       <DevMarker />
     </div>
   )

@@ -130,6 +130,7 @@ import { Receipt, Check, AlertCircle, Clock } from 'lucide-react'
 | Выйти | `LogOut` |
 | Привязка / link | `Link2` |
 | Ключ | `KeyRound` |
+| Сканирование кода маркировки | `ScanLine` |
 | Пробить чек / отправить | `ArrowRight` или `Send` |
 | Замок (read-only) | `Lock` |
 | Refresh | `RefreshCcw` |

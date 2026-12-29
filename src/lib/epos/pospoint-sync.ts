@@ -42,6 +42,7 @@ import {
   getPospointClient,
   isPospointFmHandedOver,
   isPospointForegroundBusy,
+  LABEL_REFRESH_SEC,
   listPendingAttempts,
   setPospointApplet,
   updatePendingAttempt,
@@ -666,7 +667,7 @@ export function runPospointFmOnce(): Promise<void> {
     // ФМ не трогаем, пока кассир сам не начал работать через Pospoint: до
     // этого им ещё может владеть старая программа (см. isPospointFmHandedOver).
     // Журнал попыток и кэш единиц ФМ не касаются — они идут как обычно.
-    const scheme = await detectPospointScheme(client).catch(() => null)
+    await detectPospointScheme(client).catch(() => null)
     try {
       if (!(await isPospointFmHandedOver())) {
         // Ключ и кассу проверяем поиском чека: ответ из базы Pospoint, без ФМ.
@@ -708,11 +709,12 @@ export function runPospointFmOnce(): Promise<void> {
 
     try {
       const items = await listEsfItems({ minAvailable: 1000, source: 'remote', limit: 5000 })
-      await ensureUnits(
+      const cache = await ensureUnits(
         client,
         items.map((i) => i.class_code),
-        { maxFetch: 20, timeoutMs: 8_000, stopOnOutage: true, labels: scheme === 'auto' },
+        { maxFetch: 20, timeoutMs: 8_000, stopOnOutage: true, labels: true, maxAgeSec: LABEL_REFRESH_SEC },
       )
+      await reportMarked(items, cache)
     } catch {
       // Справочник недоступен — на чеке единица возьмётся из прихода или «шт».
     }
@@ -722,6 +724,23 @@ export function runPospointFmOnce(): Promise<void> {
       fmInFlight = null
     })
   return fmInFlight
+}
+
+let markedReported = ''
+
+/**
+ * Какие товары на остатке маркированные — на сервер, когда список изменился: сами
+ * они в подбор не попадают, и по этой записи видно, почему.
+ */
+async function reportMarked(items: Array<{ name: string; class_code: string }>, cache: Awaited<ReturnType<typeof ensureUnits>>): Promise<void> {
+  const mxiks = [...new Set(items.map((i) => i.class_code))].filter((m) => (cache[m]?.label ?? 0) > 0).sort()
+  const key = mxiks.join(',')
+  if (key === markedReported) return
+  markedReported = key
+  await log.info('pospoint.status', `Маркированных ИКПУ на остатке: ${mxiks.length}`, {
+    event: 'marked',
+    items: mxiks.map((mxik) => ({ mxik, name: items.find((i) => i.class_code === mxik)?.name })),
+  })
 }
 
 let started = false
@@ -776,6 +795,7 @@ export function _resetPospointHealthForTests(): void {
   incident = null
   healInFlight = null
   identityCheckedAt = 0
+  markedReported = ''
   pressTimes.length = 0
   reportTimes.length = 0
   forceRecheck = false

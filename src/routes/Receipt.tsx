@@ -42,6 +42,7 @@ import {
 } from '@/lib/epos'
 import { syncFromServer } from '@/lib/inventory'
 import { PospointOutcomeUnknownError } from '@/lib/epos/pospoint'
+import { MarkCodesCancelledError } from '@/lib/epos/marking'
 import { displayFiscalSign } from '@/lib/epos/pospoint-autoinput'
 import {
   MoyskladClient,
@@ -755,6 +756,11 @@ export default function Receipt() {
         toast.error('Неизвестно, пробит ли чек. Нажмите «Фискализировать» ещё раз — программа сначала проверит.', {
           duration: 10000,
         })
+        return
+      }
+      // Кассир закрыл сканирование — документ исправен, ничего не отправлено.
+      if (e instanceof MarkCodesCancelledError) {
+        setError(e.message)
         return
       }
       setError(formatErrorForUser(e))

@@ -796,6 +796,9 @@ function ManualReceiptModalBody(props: BodyProps) {
                           {inCart > 0 && (
                             <span className="text-primary"> · в чеке {inCart}</span>
                           )}
+                          {pi.marked && (
+                            <span className="text-warning"> · маркированный, нужен код с упаковки</span>
+                          )}
                           {lockedToOther && (
                             <span className="text-warning">
                               {' '}

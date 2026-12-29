@@ -158,6 +158,8 @@ export interface PospointSaleItem {
   /** Скидка на всю позицию, сумы. */
   discount?: number
   barcode?: string
+  /** Коды маркировки: по одному на штуку, весовому товару — один. */
+  mkCode?: string[]
 }
 
 export interface PospointSaleParams {
@@ -171,6 +173,8 @@ export interface PospointSaleParams {
   cardType?: 1 | 2
   /** false — печатаем сами (наш шаблон чека); true — печатает Pospoint («Автоввод»). */
   print?: boolean
+  /** При отказе прислать все недействительные коды маркировки сразу. */
+  mkDetailed?: boolean
 }
 
 export interface PospointRefundItem {
@@ -180,6 +184,8 @@ export interface PospointRefundItem {
   amount: number
   /** Цена за единицу из чека продажи, сумы. */
   price: number
+  /** Коды маркировки возвращаемых штук — из чека продажи. */
+  mkCode?: string[]
 }
 
 export interface PospointRefundParams {
@@ -225,6 +231,7 @@ export interface PospointPreSaleParams {
   byCash: number
   byCard: number
   cardType?: 1 | 2
+  mkDetailed?: boolean
 }
 
 /** Строку продажи касса ищет по sku → ИКПУ или штрихкоду → названию. */
@@ -234,6 +241,7 @@ export interface PospointPreRefundItem {
   barcode?: string
   name?: string
   amount: number
+  mkCode?: string[]
 }
 
 export interface PospointPreRefundParams {
@@ -330,6 +338,7 @@ export interface PospointMxikPackage {
 export interface PospointMxikInfo {
   mxik: string
   name?: string
+  /** 1 и больше — товар маркируется, без кода его не продать. */
   label?: number
   cashSale?: number
   packages?: PospointMxikPackage[]
@@ -562,6 +571,19 @@ export class PospointClient {
   async getMxikInfo(mxik: string, timeoutMs = 30_000): Promise<PospointMxikInfo[]> {
     const r = await this.call<PospointMxikInfo[]>('getMxikInfo', { mxik, size: 5 }, timeoutMs)
     return Array.isArray(r) ? r : []
+  }
+
+  /** Действителен ли код маркировки: Pospoint спрашивает налоговую, даже если у организации проверка выключена. */
+  validateMarkCode(params: {
+    /** ИКПУ. */
+    productCode: string
+    packageCode?: number
+    /** Код без криптохвоста. */
+    mkCode: string
+    /** Всё содержимое квадратного кода. */
+    mkCodeFull?: string
+  }): Promise<{ valid?: boolean; message?: string }> {
+    return this.call('validateMarkCode', params, 30_000)
   }
 
   /** Один запрос к кассе, в очереди за предыдущими. */

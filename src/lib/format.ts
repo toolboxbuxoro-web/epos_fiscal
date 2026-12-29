@@ -37,6 +37,17 @@ export function formatDateTime(epochSec: number): string {
   return `${dd}.${mm}.${yyyy} ${HH}:${MM}`
 }
 
+/**
+ * «20260516095418» (`fiscal_datetime`) → epoch секунды, 0 — формат другой.
+ * Это местное время магазина: через `Date.UTC` чек показывался на 5 часов позже.
+ */
+export function parseFiscalDateTime(s: string): number {
+  const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/.exec(s)
+  if (!m) return 0
+  const [y, mo, d, h, mi, se] = m.slice(1).map(Number) as [number, number, number, number, number, number]
+  return Math.floor(new Date(y, mo - 1, d, h, mi, se).getTime() / 1000)
+}
+
 /** Epoch секунды → "DD.MM.YYYY". */
 export function formatDate(epochSec: number): string {
   if (!epochSec) return ''

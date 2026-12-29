@@ -186,6 +186,9 @@ vi.mock('@/lib/db', async () => {
     getDb: async () => ({
       select: async (sql: string, params: any[]) => {
         if (/FROM fiscal_receipts WHERE id = \$1/.test(sql)) return H.fr.filter((f) => f.id === params[0])
+        // Поиск проданного и возвращённого кода маркировки (marking-check.ts).
+        if (/FROM fiscal_receipts WHERE instr/.test(sql)) return H.fr.filter((f) => f.request_json.includes(params[0]))
+        if (/FROM fiscal_refunds WHERE instr/.test(sql)) return H.refunds.filter((f) => f.request_json.includes(params[0]))
         if (/FROM match_items mi/.test(sql)) {
           const m = H.matches.find((x) => x.id === params[0])
           return (m?.items ?? []).map((mi: any) => ({
@@ -306,6 +309,8 @@ class FakePospoint {
   mxik: Record<string, Array<{ code: number; nameRu: string }>> = {}
   /** ИКПУ с обязательной маркировкой. */
   marked: string[] = []
+  /** Коды, которые налоговая считает действительными. */
+  goodCodes: string[] = []
   private chain: Promise<void> = Promise.resolve()
 
   inject(method: string, ...f: Fault[]) {
@@ -454,7 +459,8 @@ class FakePospoint {
       if (!it.sku || it.sku.length > 64) this.notes.push(`items[${i}].sku=${it.sku}`)
       const known = this.mxik[it.mxik]
       if (known && !known.some((k) => k.code === it.packageCode)) return 14825
-      if (this.marked.includes(it.mxik) && !it.mkCode?.length) return 14826
+      if (it.mkCode && ![1, Math.ceil(it.amount)].includes(it.mkCode.length)) return 14817
+      if (this.marked.includes(it.mxik) && !it.mkCode?.every((c: string) => this.goodCodes.includes(c))) return 14823
       const d = this.money(`items[${i}].discount`, it.discount ?? 0)
       total += this.money(`items[${i}].price`, it.price) * it.amount - d
     }
@@ -691,6 +697,8 @@ class FakePospoint {
         const pk = this.mxik[p.mxik]
         return { id, result: pk ? [{ mxik: p.mxik, name: 'X', packages: pk, label: this.marked.includes(p.mxik) ? 1 : 0 }] : [] }
       }
+      case 'validateMarkCode':
+        return { id, result: this.goodCodes.includes(p.mkCode) ? { valid: true, message: '' } : { valid: false, message: 'Код не найден' } }
       default:
         return err(id, -32601)
     }
@@ -796,7 +804,9 @@ async function loadModules() {
   const sync = await import('../pospoint-sync')
   const auto = await import('../pospoint-autoinput')
   const settleMod = await import('../pospoint-settle')
-  M = { fiscalize: f.fiscalize, processRefund: r.processRefund, pp, ppc, sync, f, r, auto, settle: settleMod }
+  const marking = await import('../marking')
+  const markCheck = await import('../marking-check')
+  M = { marking, markCheck, fiscalize: f.fiscalize, processRefund: r.processRefund, pp, ppc, sync, f, r, auto, settle: settleMod }
 }
 await loadModules()
 
@@ -946,9 +956,9 @@ beforeEach(() => {
   set(
     SettingKey.PospointUnitsCache,
     JSON.stringify({
-      [MX_A]: { at: nowSec, packages: [{ code: 1461415, name: 'шт' }] },
-      [MX_B]: { at: nowSec, packages: [{ code: 1461415, name: 'шт' }] },
-      [MX_C]: { at: nowSec, packages: [{ code: 1461415, name: 'шт' }] },
+      [MX_A]: { at: nowSec, packages: [{ code: 1461415, name: 'шт' }], label: 0 },
+      [MX_B]: { at: nowSec, packages: [{ code: 1461415, name: 'шт' }], label: 0 },
+      [MX_C]: { at: nowSec, packages: [{ code: 1461415, name: 'шт' }], label: 0 },
     }),
   )
 })
@@ -2243,14 +2253,278 @@ describe('Pospoint «Автоввод» предчеками', () => {
     expect(fake.sales()[0]!.params.items[0].packageCode).toBe(222)
   })
 
-  it('в чеке маркированный товар — не пробит, кассиру названо какой', async () => {
-    fake.marked = [MX_B]
-    fake.mxik[MX_B] = [{ code: 1461415, nameRu: 'шт' }]
-    const r = await sell(two(freeId), cash(5_800_000))
-    expect(r.ok).toBe(false)
-    expect(msg(r)).toMatch(/маркировкой.*«Свёрла»/)
-    expect(await pendingNames()).toEqual([])
-    expect(stockOf(2)).toMatchObject({ consumed: 0, reserved: 0 })
+  describe('маркированный товар', () => {
+    const C1 = '010478002340001221AAAA0001'
+    const C2 = '010478002340001221AAAA0002'
+    const C3 = '010478002340001221AAAA0003'
+    const setCache = (over: Record<string, unknown>) => {
+      const c = JSON.parse(H.settings.get(SettingKey.PospointUnitsCache)!)
+      H.settings.set(SettingKey.PospointUnitsCache, JSON.stringify({ ...c, ...over }))
+    }
+    const at = () => Math.floor(Date.now() / 1000)
+    /** Свёрла (MX_B) маркированные; на каждый запрос кассир «сканирует» answer. */
+    const asked: any[] = []
+    let stop = () => {}
+    const cashier = (answer: (r: any) => Record<number, string[]> | null) => {
+      stop()
+      stop = M.marking.subscribeMarkRequest(() => {
+        const r = M.marking.getMarkRequest()
+        if (!r) return
+        asked.push(r)
+        const a = answer(r)
+        if (a) M.marking.answerMarkCodes(a)
+        else M.marking.cancelMarkCodes()
+      })
+    }
+    const pcs = (n: number) => mkBuild([cand(A(), 1000, 2_400_000), cand(B(), n * 1000, n * 1_000_000)], freeId)
+    const soldWith = async (codes: string[]) => {
+      cashier(() => ({ 1: codes }))
+      const r = await sell(pcs(codes.length), cash(2_400_000 + codes.length * 1_000_000))
+      expect(r.ok, msg(r)).toBe(true)
+      asked.length = 0
+      return H.fr.at(-1)
+    }
+    const refundCalls = () => fake.calls.filter((c) => c.method === 'sendRefundPreReceipt')
+
+    beforeEach(() => {
+      asked.length = 0
+      fake.marked = [MX_B]
+      fake.goodCodes = [C1, C2, C3]
+      fake.preCashier = { do: 'issue', afterMs: 1_000 }
+      setCache({ [MX_B]: { at: at(), packages: [{ code: 1461415, name: 'шт' }], label: 1 } })
+    })
+    afterEach(() => stop())
+
+    it('кассир закрыл сканирование — в Pospoint ничего не ушло, остатки не тронуты', async () => {
+      cashier(() => null)
+      const r = await sell(two(freeId), cash(5_800_000))
+      expect(r.ok).toBe(false)
+      expect(msg(r)).toMatch(/Чек не пробит.*коды маркировки не отсканированы/)
+      expect(fake.count('sendPreReceipt')).toBe(0)
+      expect(inv('reserve')).toHaveLength(0)
+      expect(await pendingNames()).toEqual([])
+      expect(H.fr).toHaveLength(0)
+    })
+
+    it('спросить некого (окна нет) — чек не уходит', async () => {
+      stop()
+      const r = await sell(two(freeId), cash(5_800_000))
+      expect(r.error.name).toBe('MarkCodesCancelledError')
+      expect(fake.count('sendPreReceipt')).toBe(0)
+    })
+
+    it('коды отсканированы — ушли в чек и сохранены, спрошено только о маркированном', async () => {
+      cashier(() => ({ 1: [C1, C2] }))
+      const r = await sell(pcs(2), cash(4_400_000))
+      expect(r.ok, msg(r)).toBe(true)
+      expect(asked).toHaveLength(1)
+      expect(asked[0]).toMatchObject({ kind: 'sale', lines: [{ index: 1, name: 'Свёрла', mxik: MX_B, packageCode: 1461415, need: 2 }] })
+      const sent = fake.calls.find((c) => c.method === 'sendPreReceipt')!.params
+      expect(sent.mkDetailed).toBe(true)
+      expect(sent.items[0].mkCode).toBeUndefined()
+      expect(sent.items[1].mkCode).toEqual([C1, C2])
+      const rj = rjOf(H.fr[0])
+      expect(rj.receipt.Items.map((i: any) => i.Labels)).toEqual([undefined, [C1, C2]])
+      expect(stockOf(2)).toMatchObject({ consumed: 2000, reserved: 0 })
+    })
+
+    it('кодов меньше, чем штук, или один дважды — спрашивает снова, чек с ними не уходит', async () => {
+      const answers = [{ 1: [C1] }, { 1: [C1, C1] }, null]
+      cashier(() => answers.shift() ?? null)
+      const r = await sell(pcs(2), cash(4_400_000))
+      expect(r.ok).toBe(false)
+      expect(asked).toHaveLength(3)
+      expect(fake.count('sendPreReceipt')).toBe(0)
+    })
+
+    it('обычный товар — ничего не спрашивает', async () => {
+      cashier(() => null)
+      const r = await sell(one(freeId), cash(2_400_000))
+      expect(r.ok, msg(r)).toBe(true)
+      expect(asked).toHaveLength(0)
+      const sent = fake.calls.find((c) => c.method === 'sendPreReceipt')!.params
+      expect(sent.mkDetailed).toBeUndefined()
+    })
+
+    it('признака ещё нет в кэше — узнаёт у справочника до отправки', async () => {
+      setCache({ [MX_B]: { at: at(), packages: [{ code: 1461415, name: 'шт' }] } })
+      fake.mxik[MX_B] = [{ code: 1461415, nameRu: 'шт' }]
+      cashier(() => ({ 1: [C1] }))
+      const r = await sell(two(freeId), cash(5_800_000))
+      expect(r.ok, msg(r)).toBe(true)
+      expect(asked).toHaveLength(1)
+    })
+
+    it('признака нет и справочник молчит — чек не уходит наугад', async () => {
+      setCache({ [MX_B]: { at: at(), packages: [{ code: 1461415, name: 'шт' }] } })
+      fake.inject('getMxikInfo', { kind: 'error', codes: [-16] })
+      cashier(() => null)
+      const r = await sell(two(freeId), cash(5_800_000))
+      expect(msg(r)).toMatch(/нужен ли код маркировки: «Свёрла».*Чек не пробит/)
+      expect(fake.count('sendPreReceipt')).toBe(0)
+      expect(inv('reserve')).toHaveLength(0)
+    })
+
+    it('признака нет, а Pospoint закрыт — говорит про Pospoint, а не про код', async () => {
+      setCache({ [MX_B]: { at: at(), packages: [], label: undefined } })
+      fake.down = true
+      const r = await sell(two(freeId), cash(5_800_000))
+      expect(msg(r)).toMatch(/Pospoint/)
+      expect(msg(r)).not.toMatch(/маркировки/)
+    })
+
+    it('товар стал маркированным недавно: первый чек отвергнут, повтор уже спрашивает код', async () => {
+      setCache({ [MX_B]: { at: at(), packages: [{ code: 1461415, name: 'шт' }], label: 0 } })
+      fake.mxik[MX_B] = [{ code: 1461415, nameRu: 'шт' }]
+      cashier(() => ({ 1: [C1] }))
+      const b = two(freeId)
+      const r = await sell(b, cash(5_800_000))
+      expect(msg(r)).toMatch(/не принял код маркировки.*«Свёрла»/)
+      expect(asked).toHaveLength(0)
+      expect(await pendingNames()).toEqual([])
+      const r2 = await sell(b, { ...cash(5_800_000), msReceiptId: r.msReceiptId })
+      expect(r2.ok, msg(r2)).toBe(true)
+      expect(asked).toHaveLength(1)
+    })
+
+    it('старая схема Pospoint — код уходит и туда', async () => {
+      fake.scheme = 'old'
+      cashier(() => ({ 1: [C1] }))
+      const r = await sell(two(freeId), cash(5_800_000))
+      expect(r.ok, msg(r)).toBe(true)
+      expect(fake.sales()[0]!.params.items[1].mkCode).toEqual([C1])
+    })
+
+    it('ответа не было, чек нашёлся позже — сохранён с кодами, второй раз не спрашивает', async () => {
+      fake.preCashier = { do: 'postpone', afterMs: 1_000 }
+      cashier(() => ({ 1: [C1] }))
+      const p = start(two(freeId), cash(5_800_000))
+      await vi.advanceTimersByTimeAsync(20_000)
+      M.auto.stopPospointWait()
+      expect((await p).error).toBeInstanceOf(M.pp.PospointOutcomeUnknownError)
+      fake.issue(freeId)
+      expect((await settle(M.settle.settlePendingAttempt(freeId))).value).toMatchObject({ status: 'saved' })
+      expect(asked).toHaveLength(1)
+      expect(rjOf(H.fr[0]).receipt.Items[1].Labels).toEqual([C1])
+    })
+
+    it('возврат: код спрошен, чужой не подходит, верный уходит и сохраняется', async () => {
+      const row = await soldWith([C1, C2])
+      const answers = [{ 0: [C3] }, { 0: [C2] }]
+      cashier(() => answers.shift() ?? null)
+      const part = { originalFiscalId: row.id, selectedItems: [{ originalItemIndex: 1, qtyMilli: 1000 }] }
+      const r = await settle(M.processRefund(part))
+      expect(r.ok, msg(r)).toBe(true)
+      expect(asked).toHaveLength(2)
+      expect(asked[0]).toMatchObject({ kind: 'refund', lines: [{ index: 0, name: 'Свёрла', need: 1, allowed: [C1, C2] }] })
+      expect(refundCalls()).toHaveLength(1)
+      expect(refundCalls()[0]!.params.items).toEqual([{ sku: 'tb-9002', amount: 1, mkCode: [C2] }])
+      expect(rjOf(H.refunds[0]).receipt.Items[0].Labels).toEqual([C2])
+      // Второй раз вернуть можно только оставшуюся штуку.
+      asked.length = 0
+      cashier(() => ({ 0: [C1] }))
+      expect((await settle(M.processRefund(part))).ok).toBe(true)
+      expect(asked[0].lines[0].allowed).toEqual([C1])
+    })
+
+    it('возврат без кода — в Pospoint ничего не ушло', async () => {
+      const row = await soldWith([C1])
+      cashier(() => null)
+      const r = await settle(M.processRefund({ originalFiscalId: row.id }))
+      expect(msg(r)).toMatch(/Возврат не оформлен/)
+      expect(refundCalls()).toHaveLength(0)
+      expect(H.refunds).toHaveLength(0)
+      expect(await pendingNames()).toEqual([])
+    })
+
+    it('возврат обычного товара из того же чека кода не требует', async () => {
+      const row = await soldWith([C1])
+      cashier(() => null)
+      const r = await settle(M.processRefund({ originalFiscalId: row.id, selectedItems: [{ originalItemIndex: 0, qtyMilli: 1000 }] }))
+      expect(r.ok, msg(r)).toBe(true)
+      expect(asked).toHaveLength(0)
+    })
+
+    it('продан без кода — вернуть может только администратор, и об этом узнаёт сервер', async () => {
+      fake.marked = []
+      setCache({ [MX_B]: { at: at(), packages: [{ code: 1461415, name: 'шт' }], label: 0 } })
+      expect((await sell(two(freeId), cash(5_800_000))).ok).toBe(true)
+      setCache({ [MX_B]: { at: at(), packages: [{ code: 1461415, name: 'шт' }], label: 1 } })
+      const row = H.fr[0]
+      const r = await settle(M.processRefund({ originalFiscalId: row.id }))
+      expect(r.error.name).toBe('MarkedRefundBlockedError')
+      expect(msg(r)).toMatch(/«Свёрла».*Позовите администратора/)
+      expect(refundCalls()).toHaveLength(0)
+      expect(errLogs()).toEqual([])
+      const r2 = await settle(M.processRefund({ originalFiscalId: row.id, allowWithoutMarkCodes: true }))
+      expect(r2.ok, msg(r2)).toBe(true)
+      expect(errLogs().map((l) => l.message)).toEqual([expect.stringMatching(/без кода маркировки — разрешил администратор/)])
+    })
+
+    it('кассир поправил чек в Pospoint: коды остались при своей строке, добавленный им товар вернёт администратор', async () => {
+      fake.preCashier = {
+        do: 'issue',
+        afterMs: 1_000,
+        items: (xs) => [...xs, { name: 'Другой', amount: 1, price: 5_000 }],
+        payments: [{ type: 'CASH', amount: 63_000 }],
+      }
+      cashier(() => ({ 1: [C1] }))
+      const s = await sell(two(freeId), cash(5_800_000))
+      expect(s.ok, msg(s)).toBe(true)
+      const row = H.fr[0]
+      expect(rjOf(row).receipt.Items.map((i: any) => i.Labels)).toEqual([undefined, [C1], undefined])
+      fake.preCashier = { do: 'issue', afterMs: 1_000 }
+      const added = { originalFiscalId: row.id, selectedItems: [{ originalItemIndex: 2, qtyMilli: 1000 }] }
+      const r = await settle(M.processRefund(added))
+      expect(r.error.name).toBe('MarkedRefundBlockedError')
+      expect(msg(r)).toMatch(/добавили в чек прямо в Pospoint.*«Другой»/)
+      expect(refundCalls()).toHaveLength(0)
+      expect((await settle(M.processRefund({ ...added, allowWithoutMarkCodes: true }))).ok).toBe(true)
+    })
+
+    it('код стёрт, возвращают всё — администратор разрешает, коды берём из чека продажи', async () => {
+      const row = await soldWith([C1, C2])
+      cashier(() => null)
+      const r = await settle(M.processRefund({ originalFiscalId: row.id, allowWithoutMarkCodes: true }))
+      expect(r.ok, msg(r)).toBe(true)
+      expect(asked).toHaveLength(0)
+      expect(rjOf(H.refunds[0]).receipt.Items[1].Labels).toEqual([C1, C2])
+    })
+
+    describe('проверка отсканированного кода', () => {
+      const line = { index: 1, name: 'Свёрла', mxik: MX_B, packageCode: 1461415, need: 2 }
+      const check = async (raw: string, taken: string[] = [], over: any = {}) =>
+        (await settle(M.markCheck.checkMarkCode(over.allowed ? 'refund' : 'sale', { ...line, ...over }, raw, taken))).value
+
+      it('действительный — принят; налоговая не знает — отказ с её причиной', async () => {
+        expect(await check(C1)).toEqual({ ok: true, code: C1 })
+        expect(await check('010478002340001221ZZZZ9999')).toMatchObject({ ok: false, reason: expect.stringMatching(/Код не найден/) })
+      })
+      it('штрихкод, повтор и проданный код — отказ без вопроса к налоговой', async () => {
+        expect((await check('4780023400012')).reason).toMatch(/обычный штрихкод/)
+        expect((await check(C1, [C1])).reason).toMatch(/уже отсканирован/)
+        await soldWith([C1])
+        const before = fake.count('validateMarkCode')
+        expect((await check(C1)).reason).toMatch(/уже продан/)
+        expect(fake.count('validateMarkCode')).toBe(before)
+      })
+      it('проданный и возвращённый код можно продать снова', async () => {
+        const row = await soldWith([C1])
+        cashier(() => ({ 1: [C1] }))
+        expect((await settle(M.processRefund({ originalFiscalId: row.id }))).ok).toBe(true)
+        expect(await check(C1)).toEqual({ ok: true, code: C1 })
+      })
+      it('налоговая недоступна или Pospoint закрыт — непроверенный код не принимаем', async () => {
+        fake.inject('validateMarkCode', { kind: 'error', codes: [-16] })
+        expect((await check(C1)).reason).toMatch(/Нет связи с налоговой/)
+        fake.down = true
+        expect((await check(C1)).reason).toMatch(/Pospoint не отвечает/)
+      })
+      it('возврат: подходит только код из чека продажи', async () => {
+        expect(await check(C1, [], { allowed: [C1] })).toEqual({ ok: true, code: C1 })
+        expect((await check(C2, [], { allowed: [C1] })).reason).toMatch(/нет в чеке продажи/)
+      })
+    })
   })
 
   for (const [name, bad] of [
@@ -2310,7 +2584,6 @@ describe('Pospoint «Автоввод» предчеками', () => {
 
   it('маркировка, предчек ждёт, Pospoint замолчал, «Не ждать» — исход неизвестен, попытка в журнале', async () => {
     fake.mxik[MX_A] = [{ code: 1461415, nameRu: 'шт' }]
-    fake.marked = [MX_A]
     fake.inject('sendPreReceipt', { kind: 'error', codes: [14823] })
     fake.pre.set(freeId, openDoc())
     const p = start(one(freeId), cash(2_400_000))
